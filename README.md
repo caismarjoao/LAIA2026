@@ -25,7 +25,7 @@ flight-delay-prediction/
 ├── src/
 │   │
 │   ├── data/
-│   │   ├── load_data.py              # Carregamento dos dados a partir das fontes disponíveis
+│   │   ├── load_data.py               # Carregamento dos dados a partir das fontes disponíveis
 │   │   ├── validate_data.py           # Validação de estrutura, tipos, missing values e regras de qualidade
 │   │   ├── clean_data.py              # Limpeza dos dados e tratamento de inconsistências
 │   │   ├── feature_engineering.py     # Criação e transformação das variáveis utilizadas pelo modelo

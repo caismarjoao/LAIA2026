@@ -1,0 +1,71 @@
+"""Data preprocessing pipeline."""
+
+from pathlib import Path
+from typing import Union
+
+import pandas as pd
+import pyarrow.parquet as parquet
+
+from load_data import load_config
+from merge_raw_csv import merge_csv_bts_flight
+from validate_data import validate_data
+from clean_data import clean_data
+from feature_engineering import feature_engineering
+
+
+PathLike = Union[str, Path]
+
+
+def print_parquet_summary(path: PathLike) -> None:
+    """Print columns, first ten rows and row count from a Parquet file."""
+    parquet_path = Path(path)
+    if not parquet_path.exists():
+        raise FileNotFoundError(f"Parquet file does not exist: {parquet_path}")
+    if not parquet_path.is_file():
+        raise IsADirectoryError(f"Parquet path is not a file: {parquet_path}")
+
+    parquet_file = parquet.ParquetFile(parquet_path)
+    data = parquet_file.read_row_group(0).slice(0, 10).to_pandas()
+    print("Columns:")
+    print(parquet_file.schema.names)
+    print("\nFirst 10 rows:")
+    print(data.head(10))
+    print(f"\nNumber of rows: {parquet_file.metadata.num_rows}")
+
+
+def preprocess_data(data_path: PathLike,config_path: PathLike,output_path: PathLike,) -> pd.DataFrame:
+    """Load, validate and save the processed BTS flight data as Parquet."""
+    data = merge_csv_bts_flight(data_path)
+
+    # LOAD CONFIG
+    config = load_config(config_path)
+
+    # VALIDATE DATA
+    validate_data(data, config)
+
+    # CLEAN DATA
+    data = clean_data(data, config)
+
+    # FEATURE ENGINEERING
+    data = feature_engineering(data, config)
+
+    # SAVE AS PARQUET
+    parquet_path = Path(output_path)
+    if parquet_path.suffix.lower() != ".parquet":
+        raise ValueError(f"Expected a Parquet output path, got: {parquet_path}")
+    parquet_path.parent.mkdir(parents=True, exist_ok=True)
+    data.to_parquet(parquet_path, index=False)
+
+    return data
+
+if __name__ == "__main__":
+    project_root = Path(__file__).resolve().parents[2]
+    preprocess_data(
+        data_path=project_root / "data" / "raw" / "bts",
+        config_path=project_root / "configs" / "datasets" / "bts_flights_config.yaml",
+        output_path=project_root / "data" / "processed" / "bts.parquet",
+    )
+    print_parquet_summary(project_root / "data" / "processed" / "bts.parquet")
+
+
+__all__ = ["preprocess_data", "print_parquet_summary"]

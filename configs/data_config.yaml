@@ -1,0 +1,13 @@
+datasets:
+
+  flights:
+    config_file: "datasets/flights.yml"
+    enabled: true
+
+  weather:
+    config_file: "datasets/weather.yml"
+    enabled: false
+
+  airports:
+    config_file: "datasets/airports.yml"
+    enabled: false

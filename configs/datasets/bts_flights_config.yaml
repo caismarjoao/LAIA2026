@@ -1,0 +1,58 @@
+dataset:
+  name: "bts_flights"
+  path: "./../../data/raw/bts"
+  source: "Bureau of Transportation Statistics"
+  years:
+    - 2022
+    - 2023
+
+schema:
+  required_columns:
+    - YEAR
+    - QUARTER
+    - MONTH
+    - DAY_OF_MONTH
+    - DAY_OF_WEEK
+    - FL_DATE
+    - OP_UNIQUE_CARRIER
+    - TAIL_NUM
+    - OP_CARRIER_FL_NUM
+    - ORIGIN_AIRPORT_ID
+    - DEST_AIRPORT_ID
+    - CRS_DEP_TIME
+    - CRS_ARR_TIME
+    - ARR_DELAY_NEW
+    - CANCELLED
+    - DIVERTED
+    - CRS_ELAPSED_TIME
+    - DISTANCE
+
+  columns:
+    remove:
+      - FLIGHTS
+      - ARR_TIME
+      - ARR_DELAY
+
+filters:
+  include:
+    CANCELLED:
+      - 0
+    DIVERTED:
+      - 0
+
+target:
+  input_column: ARR_DELAY_NEW
+  output_column: DELAY_CLASS
+
+  classes:
+    0:
+      min: null
+      max: 14
+
+    1:
+      min: 15
+      max: 60
+
+    2:
+      min: 61
+      max: null
