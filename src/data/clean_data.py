@@ -3,7 +3,7 @@ import numpy as np
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, FunctionTransformer
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, FunctionTransformer, StandardScaler
 import os
 import joblib
 
@@ -23,57 +23,43 @@ def clean_data(data, config):
     data = handle_missing_values(data)
     return data
 
-
-
 def converter_para_texto(df):
     return df.where(df.isna(), df.astype(str))
 
+
+# 1. Features definidas após EDA (Removidas as variáveis de Data Leakage)
 numeric_features = [
     'YEAR', 'QUARTER', 'MONTH', 'DAY_OF_MONTH', 'DAY_OF_WEEK', 
-    'OP_CARRIER_FL_NUM', 'CRS_DEP_TIME', 'CRS_ARR_TIME', 
-    'CRS_ELAPSED_TIME', 'DISTANCE'
+    'OP_CARRIER_FL_NUM', 'CRS_DEP_TIME', 'DISTANCE'
 ]
 
-# Poucas categorias OneHotEncoder
 low_card_categorical = ['OP_UNIQUE_CARRIER']
-
-# Muitas categorias OrdinalEncoder
 high_card_categorical = ['TAIL_NUM', 'ORIGIN_AIRPORT_ID', 'DEST_AIRPORT_ID']
 
-# Preenche nulos com a mediana
+# 2. Pipeline Numérico (Mediana + Normalização)
 numeric_transformer = Pipeline(steps=[
-    ('imputer', SimpleImputer(strategy='median'))
+    ('imputer', SimpleImputer(strategy='median')),
+    ('scaler', StandardScaler()) # <--- Esta é a linha que fecha a tua tarefa da Normalização!
 ])
 
-# OneHotEncoder
+# 3. Pipeline OneHotEncoder
 onehot_transformer = Pipeline(steps=[
     ('to_string', FunctionTransformer(converter_para_texto)),
     ('imputer', SimpleImputer(strategy='constant', fill_value='UNKNOWN')),
     ('onehot', OneHotEncoder(handle_unknown='ignore', sparse_output=False)) 
 ])
 
-# OrdinalEncoder
+# 4. Pipeline OrdinalEncoder
 ordinal_transformer = Pipeline(steps=[
     ('to_string', FunctionTransformer(converter_para_texto)),
     ('imputer', SimpleImputer(strategy='constant', fill_value='UNKNOWN')),
     ('ordinal', OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=-1))
 ])
 
-# 4. Juntar os 3 blocos no ColumnTransformer
+# 5. Juntar os 3 blocos no ColumnTransformer final
 preprocessor = ColumnTransformer(
     transformers=[
         ('num', numeric_transformer, numeric_features),
         ('cat_onehot', onehot_transformer, low_card_categorical),
         ('cat_ordinal', ordinal_transformer, high_card_categorical)
     ])
-
-# ==========================================
-# TREINO REAL 
-# ==========================================
-# ex: df = pd.read_csv("DATA/T_ONTIME_REPORTING_COMBINED.csv")
-# ex: X_train = df[numeric_features + low_card_categorical + high_card_categorical]
-# ex: preprocessor.fit(X_train)
-
-# os.makedirs("models", exist_ok=True)
-# joblib.dump(preprocessor, "models/preprocessing.pkl")
-# print("\nPipeline guardado com sucesso em 'models/preprocessing.pkl'")
