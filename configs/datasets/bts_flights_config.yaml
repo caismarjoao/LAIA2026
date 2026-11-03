@@ -51,8 +51,8 @@ target:
 
     1:
       min: 15
-      max: 60
+      max: 59
 
     2:
-      min: 61
+      min: 60
       max: null
