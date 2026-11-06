@@ -20,6 +20,7 @@ def create_delay_class(data, config):
     data[output_column] = data[input_column].apply(classify_delay)
     return data.drop(columns=[input_column])
 
+
 def feature_engineering(data, config):
     data = create_delay_class(data, config)
     return data
