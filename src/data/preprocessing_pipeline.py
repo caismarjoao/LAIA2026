@@ -6,11 +6,11 @@ from typing import Union
 import pandas as pd
 import pyarrow.parquet as parquet
 
-from load_data import load_config
-from merge_raw_csv import merge_csv_bts_flight
-from validate_data import validate_data
-from clean_data import clean_data
-from feature_engineering import feature_engineering
+from src.data.load_data import load_config
+from src.data.merge_raw_csv import merge_csv_bts_flight
+from src.data.validate_data import validate_data
+from src.data.clean_data import clean_data
+from src.data.feature_engineering import feature_engineering
 
 
 PathLike = Union[str, Path]
