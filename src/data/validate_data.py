@@ -35,7 +35,9 @@ def validate_data(data: pd.DataFrame, config: Config) -> dict[str, Any]:
     required_columns = schema.get("required_columns", [])
     columns_config = schema.get("columns", {})
     if not isinstance(required_columns, list):
-        raise ValueError("Configuration field 'schema.required_columns' must be a list.")
+        raise ValueError(
+            "Configuration field 'schema.required_columns' must be a list."
+        )
     if not isinstance(columns_config, Mapping):
         raise ValueError("Configuration field 'schema.columns' must be a mapping.")
 
@@ -43,7 +45,9 @@ def validate_data(data: pd.DataFrame, config: Config) -> dict[str, Any]:
     if not isinstance(remove_columns, list):
         raise ValueError("Configuration field 'schema.columns.remove' must be a list.")
 
-    missing_columns = [column for column in required_columns if column not in data.columns]
+    missing_columns = [
+        column for column in required_columns if column not in data.columns
+    ]
     if missing_columns:
         raise ValueError(f"Missing required columns: {missing_columns}")
 
