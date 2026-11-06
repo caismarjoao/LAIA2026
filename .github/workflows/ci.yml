@@ -42,5 +42,7 @@ jobs:
           bandit -r src/ -c "pyproject.toml" --ignore-nosec || true
 
       - name: Run Tests & Coverage (Pytest)
+        env:
+            PYTHONPATH: .
         run: |
           pytest tests/ --cov=src --cov-report=term-missing
