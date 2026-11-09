@@ -6,7 +6,6 @@ from typing import Any, Mapping, Union
 import pandas as pd
 import yaml
 
-
 PathLike = Union[str, Path]
 Config = Mapping[str, Any]
 
@@ -30,13 +29,9 @@ def load_config(path: PathLike) -> Config:
     config_path = Path(path)
 
     if not config_path.exists():
-        raise FileNotFoundError(
-            f"Configuration file does not exist: {config_path}"
-        )
+        raise FileNotFoundError(f"Configuration file does not exist: {config_path}")
     if not config_path.is_file():
-        raise IsADirectoryError(
-            f"Configuration path is not a file: {config_path}"
-        )
+        raise IsADirectoryError(f"Configuration path is not a file: {config_path}")
 
     with config_path.open(encoding="utf-8") as config_file:
         config = yaml.safe_load(config_file)

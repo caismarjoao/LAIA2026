@@ -1,0 +1,48 @@
+name: CI Pipeline (Quality, Security & Tests)
+
+on:
+  push:
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  quality-and-testing:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # Instala todas as ferramentas e dependências a partir do ficheiro
+          pip install -r requirements.txt
+
+      - name: Check Code Formatting (Black)
+        run: |
+          black --check src/ tests/
+
+      - name: Code Linting (Flake8)
+        run: |
+          # Falha a pipeline se houver erros críticos de sintaxe ou variáveis não definidas
+          flake8 src/ tests/ --count --select=E9,F63,F7,F82 --show-source --statistics
+          # Apenas avisa (não falha a pipeline) se houver linhas compridas ou funções complexas
+          flake8 src/ tests/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+      - name: Security Scan (Bandit)
+        run: |
+          bandit -r src/ -c "pyproject.toml" --ignore-nosec || true
+
+      - name: Run Tests & Coverage (Pytest)
+        env:
+            PYTHONPATH: .
+        run: |
+          pytest tests/ --cov=src --cov-report=term-missing
