@@ -1,3 +1,9 @@
 pandas
+numpy
 PyYAML
 pyarrow
+scikit-learn
+joblib
+mlflow
+docker
+pytest
