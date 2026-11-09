@@ -1,4 +1,5 @@
 """Treino temporal Random Forest + registo do pipeline no MLflow."""
+
 import os
 from pathlib import Path
 
@@ -12,7 +13,10 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 
 from src.data.clean_data import (
-    preprocessor, numeric_features, low_card_categorical, high_card_categorical
+    preprocessor,
+    numeric_features,
+    low_card_categorical,
+    high_card_categorical,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -29,21 +33,25 @@ def main():
             f"Dataset nao encontrado: {DATA_PATH}. "
             "Usa o teu bts.parquet ou gera um dataset demo."
         )
-    features = list(dict.fromkeys(
-        numeric_features + low_card_categorical + high_card_categorical
-    ))
-    if not all(col in features for col in ["YEAR", "MONTH", "DAY_OF_MONTH", "CRS_DEP_TIME"]):
+    features = list(
+        dict.fromkeys(numeric_features + low_card_categorical + high_card_categorical)
+    )
+    if not all(
+        col in features for col in ["YEAR", "MONTH", "DAY_OF_MONTH", "CRS_DEP_TIME"]
+    ):
         raise ValueError("As features de ordenacao temporal estao em falta.")
 
     print("1. A carregar bts.parquet...", flush=True)
     df = pd.read_parquet(DATA_PATH, columns=features + ["DELAY_CLASS"])
     # Os aeroportos foram guardados como inteiros no teu treino original.
     dtypes = {col: "float32" for col in numeric_features}
-    dtypes.update({
-        "ORIGIN_AIRPORT_ID": "int32",
-        "DEST_AIRPORT_ID": "int32",
-        "DELAY_CLASS": "int8",
-    })
+    dtypes.update(
+        {
+            "ORIGIN_AIRPORT_ID": "int32",
+            "DEST_AIRPORT_ID": "int32",
+            "DELAY_CLASS": "int8",
+        }
+    )
     df = df.astype(dtypes)
 
     print("2. A ordenar cronologicamente e separar 80/20...", flush=True)
@@ -61,33 +69,42 @@ def main():
     y_train = y_train.loc[X_train.index]
     del df, X, y
 
-    print(f"   Treino: {len(X_train)} de {total_train}; Teste: {len(X_test)}", flush=True)
+    print(
+        f"   Treino: {len(X_train)} de {total_train}; Teste: {len(X_test)}", flush=True
+    )
     classifier = RandomForestClassifier(
-        n_estimators=50, max_depth=10, random_state=42, n_jobs=-1,
+        n_estimators=50,
+        max_depth=10,
+        random_state=42,
+        n_jobs=-1,
         class_weight="balanced",
     )
-    pipeline = Pipeline([
-        ("preprocessor", preprocessor),
-        ("classifier", classifier),
-    ])
+    pipeline = Pipeline(
+        [
+            ("preprocessor", preprocessor),
+            ("classifier", classifier),
+        ]
+    )
 
     mlflow.set_experiment("flight-delay-baseline")
     with mlflow.start_run(run_name="random-forest-baseline"):
-        mlflow.log_params({
-            "train_fraction": TRAIN_FRACTION,
-            "test_fraction": 0.2,
-            "train_rows": len(X_train),
-            "test_rows": len(X_test),
-            "n_estimators": 50,
-            "max_depth": 10,
-            "class_weight": "balanced",
-            "random_state": 42,
-            "first_test_date": (
-                f"{int(first_test['YEAR']):04d}-"
-                f"{int(first_test['MONTH']):02d}-"
-                f"{int(first_test['DAY_OF_MONTH']):02d}"
-            ),
-        })
+        mlflow.log_params(
+            {
+                "train_fraction": TRAIN_FRACTION,
+                "test_fraction": 0.2,
+                "train_rows": len(X_train),
+                "test_rows": len(X_test),
+                "n_estimators": 50,
+                "max_depth": 10,
+                "class_weight": "balanced",
+                "random_state": 42,
+                "first_test_date": (
+                    f"{int(first_test['YEAR']):04d}-"
+                    f"{int(first_test['MONTH']):02d}-"
+                    f"{int(first_test['DAY_OF_MONTH']):02d}"
+                ),
+            }
+        )
 
         print("3. A treinar...", flush=True)
         pipeline.fit(X_train, y_train)
@@ -115,7 +132,10 @@ def main():
         )
         print(f"Modelo registado: {MODEL_NAME}", flush=True)
         print(f"Model URI: {info.model_uri}", flush=True)
-        print("Consulta Models na interface MLflow e promove a versao validada para champion.", flush=True)
+        print(
+            "Consulta Models na interface MLflow e promove a versao validada para champion.",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

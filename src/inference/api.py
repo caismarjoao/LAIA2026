@@ -1,4 +1,5 @@
 """HTTP layer. The MLflow model is loaded once, not on each request."""
+
 import logging
 from contextlib import asynccontextmanager
 
@@ -22,7 +23,9 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Flight Delay Classification API", version="1.1.0", lifespan=lifespan)
+app = FastAPI(
+    title="Flight Delay Classification API", version="1.1.0", lifespan=lifespan
+)
 
 
 @app.get("/health")

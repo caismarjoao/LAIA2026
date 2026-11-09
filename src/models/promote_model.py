@@ -1,4 +1,5 @@
 """Associar alias champion a uma versao APROVADA do Model Registry."""
+
 import os
 import sys
 

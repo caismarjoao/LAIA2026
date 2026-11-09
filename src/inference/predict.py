@@ -1,4 +1,5 @@
 """Pure inference, independent from HTTP, Docker and the MLflow API."""
+
 import pandas as pd
 
 from src.data.clean_data import numeric_features
@@ -43,8 +44,7 @@ def predict_flights(model, flights: list[dict]) -> list[dict]:
         {
             "predicted_delay_class": int(pred),
             "probabilities": {
-                str(int(label)): float(prob)
-                for label, prob in zip(labels, proba)
+                str(int(label)): float(prob) for label, prob in zip(labels, proba)
             },
         }
         for pred, proba in zip(predicted, probabilities)
