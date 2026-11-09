@@ -8,3 +8,7 @@ mlflow==3.18
 python-dotenv
 docker
 pytest
+pytest-cov
+black
+flake8
+bandit

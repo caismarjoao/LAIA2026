@@ -6,12 +6,11 @@ from typing import Union
 import pandas as pd
 import pyarrow.parquet as parquet
 
-from load_data import load_config
-from merge_raw_csv import merge_csv_bts_flight
-from validate_data import validate_data
-from clean_data import clean_data
-from feature_engineering import feature_engineering
-
+from src.data.load_data import load_config
+from src.data.merge_raw_csv import merge_csv_bts_flight
+from src.data.validate_data import validate_data
+from src.data.clean_data import clean_data
+from src.data.feature_engineering import feature_engineering
 
 PathLike = Union[str, Path]
 
@@ -33,7 +32,11 @@ def print_parquet_summary(path: PathLike) -> None:
     print(f"\nNumber of rows: {parquet_file.metadata.num_rows}")
 
 
-def preprocess_data(data_path: PathLike,config_path: PathLike,output_path: PathLike,) -> pd.DataFrame:
+def preprocess_data(
+    data_path: PathLike,
+    config_path: PathLike,
+    output_path: PathLike,
+) -> pd.DataFrame:
     """Load, validate and save the processed BTS flight data as Parquet."""
     data = merge_csv_bts_flight(data_path)
 
@@ -57,6 +60,7 @@ def preprocess_data(data_path: PathLike,config_path: PathLike,output_path: PathL
     data.to_parquet(parquet_path, index=False)
 
     return data
+
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parents[2]
