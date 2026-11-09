@@ -1,2 +1,8 @@
 /data/
 **/__pycache__
+.env
+models/*.pkl
+.coverage
+
+# MLflow local tracking store (db + artifacts)
+mlruns/
