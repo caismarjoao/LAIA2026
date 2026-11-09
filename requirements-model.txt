@@ -1,0 +1,8 @@
+# Versions compativeis e IGUAIS em training e inference.
+# Ajusta se o teu clean_data.py utilizar outras bibliotecas.
+mlflow==3.16.1
+scikit-learn==1.7.2
+pandas==2.3.3
+numpy==2.3.4
+joblib==1.5.2
+# Exemplo: category_encoders==2.8.1 (se o teu preprocessor o usar)
