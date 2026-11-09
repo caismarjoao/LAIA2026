@@ -3,3 +3,4 @@
 
 # MLflow local tracking store (db + artifacts)
 mlruns/
+.env
