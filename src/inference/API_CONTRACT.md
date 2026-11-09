@@ -1,31 +1,34 @@
-# API contract (PROVISIONAL — MUST be checked against the official evaluator specification)
+# API contract (PROVISIONAL — verify against the official evaluator specification)
 
-The source project's actual API specification was **not provided**. This package
-preserves the existing batch envelope and response structure; these are NOT
-guaranteed to be what the centralized evaluator expects.
+This document describes the **current** FastAPI `/classify` implementation. The official evaluator contract has not yet been provided, so the request and response formats are not guaranteed to match it.
 
 ## Request: POST /classify
 
 - JSON `Content-Type: application/json`
 - Exactly one top-level key: `flights`
-- `flights`: nonempty list (max 1000) of objects, each including **all**:
+- `flights`: nonempty list (maximum 1000) of flight objects, each containing **all 12 fields**:
   - `YEAR`: integer, 1900..2100
+  - `QUARTER`: integer, 1..4, consistent with `MONTH`
   - `MONTH`: integer, 1..12
   - `DAY_OF_MONTH`: integer, valid calendar day
-  - `CRS_DEP_TIME`: integer HHMM (e.g. 1430, not a string)
-  - `DISTANCE`: numeric, positive, <= 50000
-  - `OP_UNIQUE_CARRIER`: 2-3 uppercase alphanumeric characters
+  - `DAY_OF_WEEK`: integer, 1..7 (Monday=1), consistent with the date
+  - `OP_CARRIER_FL_NUM`: positive integer
+  - `CRS_DEP_TIME`: integer HHMM, 0000..2359, valid minutes
+  - `DISTANCE`: positive number, <= 50000
+  - `OP_UNIQUE_CARRIER`: 2–3 uppercase alphanumeric characters
+  - `TAIL_NUM`: nonempty string, maximum 20 characters
   - `ORIGIN_AIRPORT_ID`: positive integer
   - `DEST_AIRPORT_ID`: positive integer
-- No extra keys, nulls, numeric strings or post-departure fields.
+- Missing or extra fields, nulls, incorrectly typed values and post-departure fields are rejected.
 
 ```json
 {
   "flights": [{
-    "YEAR": 2025, "MONTH": 6, "DAY_OF_MONTH": 15,
+    "YEAR": 2025, "QUARTER": 2, "MONTH": 6, "DAY_OF_MONTH": 15,
+    "DAY_OF_WEEK": 7, "OP_CARRIER_FL_NUM": 1234,
     "CRS_DEP_TIME": 1430, "DISTANCE": 600.0,
-    "OP_UNIQUE_CARRIER": "AA", "ORIGIN_AIRPORT_ID": 10135,
-    "DEST_AIRPORT_ID": 10397
+    "OP_UNIQUE_CARRIER": "AA", "TAIL_NUM": "N123AA",
+    "ORIGIN_AIRPORT_ID": 10135, "DEST_AIRPORT_ID": 10397
   }]
 }
 ```
@@ -35,32 +38,30 @@ guaranteed to be what the centralized evaluator expects.
 ```json
 {
   "predictions": [{
-    "predicted_delay_class": 1,
-    "probabilities": {"0": 0.2, "1": 0.8}
+    "predicted_delay_class": 2,
+    "probabilities": {"0": 0.12, "1": 0.23, "2": 0.65}
   }]
 }
 ```
 
-- The number of predictions must match the number of input flights.
-- Probabilities are finite numbers in [0,1], sum to 1, and include the predicted class.
-- Labels can be different integers depending on the trained model.
+- One prediction per input flight, in the same order.
+- `predicted_delay_class` is an integer; the classes depend on the trained model.
+- Probabilities are finite values between 0 and 1, sum to approximately 1 and include the predicted class.
+- Example probabilities are illustrative.
 
 ## Errors
 
-- 422: malformed JSON, invalid shape/types/values, extra or missing fields.
-  Uses FastAPI's default `{"detail": [...]}` response. FastAPI may include the rejected input value in the validation details; do not log sensitive payloads.
-- 500: model inference or output contract violation, generic `{"detail": "Inference failed"}`.
-- Startup fails if the loaded model features do not match this schema.
+- **422**: malformed JSON, invalid values/types, missing or extra fields.
+- **500**: inference failure or invalid model output (`{"detail": "Inference failed"}`).
+- **Startup failure**: the model cannot be loaded or its features do not match the API schema.
 
-## Before submitting to the centralized evaluator
+## Model and data leakage
 
-1. Compare the **official** JSON request envelope and case-sensitive feature names.
-2. Compare single-flight vs batch semantics and the permitted data types.
-3. Compare response keys, list vs object, class label conventions and errors.
-4. Update `schemas.py`, these examples and `tests/test_api.py` to match the spec.
-5. Run `python -m pytest -q`, then the Docker smoke test.
-6. If the real saved model uses additional/different features, update the
-   schema and retrain if necessary: `assert_model_contract` intentionally
-   refuses to serve a model with a mismatched feature set.
-7. Audit model features and any engineered features for pre-departure availability;
-   a blacklist is not a substitute for a full feature provenance audit.
+- The API loads the approved (`champion`) pipeline from MLflow. Its preprocessing runs automatically during inference.
+- Only pre-departure features may be used. `TAIL_NUM` must be verified as available at prediction time; otherwise the input contract and model need revising.
+
+## Before external evaluation
+
+1. Confirm exact input fields, JSON structure and response keys in the **official** specification.
+2. Check that all 12 model features are allowed and available before departure.
+3. Run `python -m pytest -q` and test `POST /classify` with the Docker API.
