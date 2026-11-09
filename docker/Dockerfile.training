@@ -1,0 +1,8 @@
+FROM python:3.11-slim
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+COPY requirements-model.txt requirements-training.txt ./
+RUN pip install --no-cache-dir -r requirements-training.txt
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+CMD ["python", "-m", "src.models.train_model"]

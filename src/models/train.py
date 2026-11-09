@@ -193,7 +193,7 @@ def main():
         y_pred = pipeline.predict(X_test)
 
         acc = accuracy_score(y_test, y_pred)
-        print(f"\n--- Resultados do Baseline ---")
+        print("\n--- Resultados do Baseline ---")
         print(f"Accuracy: {acc:.2%}")
         print("\nRelatório Detalhado:")
         print(classification_report(y_test, y_pred))

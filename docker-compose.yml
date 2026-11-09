@@ -1,0 +1,78 @@
+name: flight-delay-mlops
+
+services:
+  mlflow:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mlflow
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --serve-artifacts
+      --artifacts-destination /mlflow/artifacts
+      --allowed-hosts localhost:*,127.0.0.1:*,mlflow:5000
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - mlflow_data:/mlflow
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  # Job one-shot. O dataset existe no host; nao vai para a imagem.
+  training:
+    profiles: ["jobs"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.training
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_NAME: flight-delay-classifier
+      TRAIN_FRACTION: "0.2"
+    volumes:
+      - ./data/processed:/app/data/processed:ro
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    command: ["python", "-m", "src.models.train_model"]
+
+  # Apenas para demonstracao: cria o Parquet no host se nao existir.
+  demo-data:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.training
+    volumes:
+      - ./data/processed:/app/data/processed
+    command: ["python", "-m", "src.data.make_demo_data"]
+
+  inference:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.inference
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_NAME: flight-delay-classifier
+      MODEL_ALIAS: champion
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
+    restart: unless-stopped
+
+volumes:
+  # Volume Docker dedicado ao MLflow: metadata SQLite e artefactos.
+  mlflow_data:
