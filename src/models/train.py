@@ -9,11 +9,21 @@ from mlflow.models import infer_signature
 from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.metrics import classification_report, accuracy_score, balanced_accuracy_score, confusion_matrix
+from sklearn.metrics import (
+    classification_report,
+    accuracy_score,
+    balanced_accuracy_score,
+    confusion_matrix,
+)
 from sklearn.utils.multiclass import unique_labels
 
 # Importar o teu preprocessor brilhante do Issue #4
-from src.data.clean_data import preprocessor, numeric_features, low_card_categorical, high_card_categorical
+from src.data.clean_data import (
+    preprocessor,
+    numeric_features,
+    low_card_categorical,
+    high_card_categorical,
+)
 
 # Percentagem do conjunto de treino usada para treinar o modelo (o teste fica sempre completo)
 TRAIN_FRACTION = 0.2
@@ -58,7 +68,9 @@ def log_evaluation(y_test, y_pred):
     }
     for label in labels:
         for metric in ("precision", "recall", "f1-score"):
-            metrics[f"test_{metric.replace('-score', '')}_class_{label}"] = report[str(label)][metric]
+            metrics[f"test_{metric.replace('-score', '')}_class_{label}"] = report[
+                str(label)
+            ][metric]
     mlflow.log_metrics(metrics)
 
     matrix = pd.DataFrame(
@@ -74,7 +86,7 @@ def main():
     project_root = Path.cwd()
     data_path = project_root / "data" / "processed" / "bts.parquet"
     model_dir = project_root / "models"
-    
+
     # Criar pasta models se não existir
     model_dir.mkdir(parents=True, exist_ok=True)
 
@@ -86,27 +98,31 @@ def main():
     print("1. A carregar os dados pré-processados...")
     # Ler só as colunas usadas e reduzir os tipos antes de ordenar (o sort cria uma cópia)
     features = numeric_features + low_card_categorical + high_card_categorical
-    df = pd.read_parquet(data_path, columns=features + ['DELAY_CLASS'])
+    df = pd.read_parquet(data_path, columns=features + ["DELAY_CLASS"])
     # Os IDs têm de ser inteiros: o converter_para_texto transformaria float em "10135.0"
-    df = df.astype({
-        **{col: 'float32' for col in numeric_features},
-        'ORIGIN_AIRPORT_ID': 'int32',
-        'DEST_AIRPORT_ID': 'int32',
-        'DELAY_CLASS': 'int8',
-    })
+    df = df.astype(
+        {
+            **{col: "float32" for col in numeric_features},
+            "ORIGIN_AIRPORT_ID": "int32",
+            "DEST_AIRPORT_ID": "int32",
+            "DELAY_CLASS": "int8",
+        }
+    )
 
     # 2. Garantir que a ordem é cronológica para o Split Temporal
     print("2. A ordenar dados temporalmente...")
-    df = df.sort_values(by=['YEAR', 'MONTH', 'DAY_OF_MONTH', 'CRS_DEP_TIME'])
+    df = df.sort_values(by=["YEAR", "MONTH", "DAY_OF_MONTH", "CRS_DEP_TIME"])
 
     # Definir X e y (Usando a coluna 'DELAY_CLASS' criada na fase de engenharia de features)
     X = df[features]
-    y = df['DELAY_CLASS']
+    y = df["DELAY_CLASS"]
 
     # 3. Train/Test Split (Temporal)
     # shuffle=False garante que o Teste são os voos mais recentes no tempo
     print("3. A dividir os dados em Treino e Teste (80/20)...")
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, shuffle=False)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, shuffle=False
+    )
     # Os dados estão ordenados e a amostra de treino só é feita a seguir, por isso estes são os limites reais
     datas_split = {
         "train_start_date": data_do_voo(X_train.iloc[0]),
@@ -114,8 +130,12 @@ def main():
         "test_start_date": data_do_voo(X_test.iloc[0]),
         "test_end_date": data_do_voo(X_test.iloc[-1]),
     }
-    print(f"   -> Treino: {datas_split['train_start_date']} a {datas_split['train_end_date']}")
-    print(f"   -> Teste: {datas_split['test_start_date']} a {datas_split['test_end_date']}")
+    print(
+        f"   -> Treino: {datas_split['train_start_date']} a {datas_split['train_end_date']}"
+    )
+    print(
+        f"   -> Teste: {datas_split['test_start_date']} a {datas_split['test_end_date']}"
+    )
 
     # Amostra aleatória só depois do split: mantém todos os meses no treino e não toca no teste
     total_treino = len(X_train)
@@ -124,40 +144,43 @@ def main():
 
     # Libertar memória antes do treino
     del df, X, y
-    print(f"   -> Treino: {len(X_train)} voos ({TRAIN_FRACTION:.0%} de {total_treino}) | Teste: {len(X_test)} voos")
+    print(
+        f"   -> Treino: {len(X_train)} voos ({TRAIN_FRACTION:.0%} de {total_treino}) | Teste: {len(X_test)} voos"
+    )
 
     # 4. Criar o Pipeline Final (Preprocessor + Modelo)
     print("4. A inicializar o Random Forest Baseline...")
     rf_model = RandomForestClassifier(
-        n_estimators=50,       # Leve e rápido
-        max_depth=10,          # Evita overfitting
+        n_estimators=50,  # Leve e rápido
+        max_depth=10,  # Evita overfitting
         random_state=RANDOM_STATE,
-        n_jobs=-1,             # Usa todos os cores do teu processador
-        class_weight='balanced'# Lida com o desequilíbrio (mais voos a horas do que atrasados)
+        n_jobs=-1,  # Usa todos os cores do teu processador
+        class_weight="balanced",  # Lida com o desequilíbrio (mais voos a horas do que atrasados)
     )
 
     # Junta a limpeza de dados e o modelo matemático num único objeto!
-    pipeline = Pipeline(steps=[
-        ('preprocessor', preprocessor),
-        ('classifier', rf_model)
-    ])
+    pipeline = Pipeline(
+        steps=[("preprocessor", preprocessor), ("classifier", rf_model)]
+    )
 
     with mlflow.start_run(run_name="random_forest_baseline"):
-        mlflow.log_params({
-            **rf_model.get_params(),
-            "model_type": type(rf_model).__name__,
-            "data_path": str(data_path.relative_to(project_root)),
-            "split_strategy": "temporal",
-            "test_size": TEST_SIZE,
-            "train_fraction": TRAIN_FRACTION,
-            "n_train_before_sampling": total_treino,
-            "n_train": len(X_train),
-            "n_test": len(X_test),
-            **datas_split,
-            "numeric_features": numeric_features,
-            "low_card_categorical": low_card_categorical,
-            "high_card_categorical": high_card_categorical,
-        })
+        mlflow.log_params(
+            {
+                **rf_model.get_params(),
+                "model_type": type(rf_model).__name__,
+                "data_path": str(data_path.relative_to(project_root)),
+                "split_strategy": "temporal",
+                "test_size": TEST_SIZE,
+                "train_fraction": TRAIN_FRACTION,
+                "n_train_before_sampling": total_treino,
+                "n_train": len(X_train),
+                "n_test": len(X_test),
+                **datas_split,
+                "numeric_features": numeric_features,
+                "low_card_categorical": low_card_categorical,
+                "high_card_categorical": high_card_categorical,
+            }
+        )
 
         # 5. Treinar o Modelo
         print("5. A treinar o modelo (isto pode demorar alguns minutos)...")
@@ -193,6 +216,7 @@ def main():
             registered_model_name=MLFLOW_REGISTERED_MODEL,
         )
     print("Sucesso! O teu pipeline está pronto para Produção.")
+
 
 if __name__ == "__main__":
     main()
