@@ -5,4 +5,5 @@ COPY requirements-model.txt requirements-training.txt ./
 RUN pip install --no-cache-dir -r requirements-training.txt
 COPY src/ ./src/
 COPY scripts/ ./scripts/
+COPY configs/ ./configs/
 CMD ["python", "-m", "src.models.train_model"]

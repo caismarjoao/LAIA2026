@@ -36,11 +36,18 @@ jobs:
             -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
+            -e TRAIN_FRACTION=0.5 \
             flight-train:${{ github.sha }} python -m src.models.train_model
 
       - name: Guardar artefactos
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: training-outputs-${{ github.sha }}
           path: outputs/
           if-no-files-found: warn
+    
+      - name: Limpar imagem
+        if: always()
+        run: |
+          docker rmi flight-train:${{ github.sha }} || true
+          docker image prune -f

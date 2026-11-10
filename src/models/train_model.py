@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import pandas as pd
@@ -24,18 +25,29 @@ from src.data.clean_data import (
     low_card_categorical,
     high_card_categorical,
 )
+from src.models.promote_model import model_name, promote_if_better
+
+# Configuração vem de variáveis de ambiente (.env ou docker-compose), com estes valores por defeito.
+# Sem .env, o MLflow usado é o servidor local: python src/tracking/start_mlflow.py
+load_dotenv()
 
 # Percentagem do conjunto de treino usada para treinar o modelo (o teste fica sempre completo)
-TRAIN_FRACTION = 0.2
+TRAIN_FRACTION = float(os.environ.get("TRAIN_FRACTION", "0.2"))
+if not 0 < TRAIN_FRACTION <= 1:
+    raise ValueError(
+        f"TRAIN_FRACTION tem de estar entre 0 e 1, recebido {TRAIN_FRACTION}"
+    )
 TEST_SIZE = 0.2
 RANDOM_STATE = 42
 
-# URI e credenciais do MLflow vêm do .env (ver .env.example); sem .env, usa o servidor local:
-# python src/tracking/start_mlflow.py
-load_dotenv()
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
-MLFLOW_EXPERIMENT = "flight_delay_classification"
-MLFLOW_REGISTERED_MODEL = "flight_delay_classifier"
+# Um experiment por tipo de modelo; MLFLOW_EXPERIMENT_NAME é a variável que o próprio MLflow usa.
+# O "or" cobre o caso de vir vazia do docker-compose
+MLFLOW_EXPERIMENT = (
+    os.environ.get("MLFLOW_EXPERIMENT_NAME") or "flight_delay_class_rf_baseline"
+)
+# Mesmo nome que a API procura (MODEL_NAME no docker-compose)
+MLFLOW_REGISTERED_MODEL = model_name()
 
 # A pasta src vai junto com o modelo, porque o pipeline depende do converter_para_texto
 SRC_DIR = Path(__file__).resolve().parents[1]
@@ -46,6 +58,9 @@ SKOPS_TRUSTED_TYPES = [
     "sklearn.tree._tree.Tree",
     "src.data.clean_data.converter_para_texto",
 ]
+
+# Temporário: sem conjunto de validação, o champion é escolhido pelo teste
+SELECTION_METRIC = "test_f1_macro"
 
 
 def data_do_voo(voo):
@@ -80,6 +95,7 @@ def log_evaluation(y_test, y_pred):
     )
     mlflow.log_text(matrix.to_csv(), "evaluation/confusion_matrix.csv")
     mlflow.log_dict(report, "evaluation/classification_report.json")
+    return metrics
 
 
 def main():
@@ -163,7 +179,7 @@ def main():
         steps=[("preprocessor", preprocessor), ("classifier", rf_model)]
     )
 
-    with mlflow.start_run(run_name="random_forest_baseline"):
+    with mlflow.start_run(run_name="random_forest_baseline") as run:
         mlflow.log_params(
             {
                 **rf_model.get_params(),
@@ -197,7 +213,7 @@ def main():
         print(f"Accuracy: {acc:.2%}")
         print("\nRelatório Detalhado:")
         print(classification_report(y_test, y_pred))
-        log_evaluation(y_test, y_pred)
+        metrics = log_evaluation(y_test, y_pred)
 
         # 7. Exportar o modelo para a API (Membro 4)
         model_path = model_dir / "baseline_model.pkl"
@@ -206,7 +222,7 @@ def main():
 
         print("8. A registar o modelo no MLflow...")
         input_example = X_test.head(5)
-        mlflow.sklearn.log_model(
+        model_info = mlflow.sklearn.log_model(
             sk_model=pipeline,
             name="model",
             signature=infer_signature(input_example, pipeline.predict(input_example)),
@@ -215,6 +231,30 @@ def main():
             skops_trusted_types=SKOPS_TRUSTED_TYPES,
             registered_model_name=MLFLOW_REGISTERED_MODEL,
         )
+
+        print(f"9. A comparar com o champion atual ({SELECTION_METRIC})...")
+        is_champion = promote_if_better(
+            MLFLOW_REGISTERED_MODEL,
+            model_info.registered_model_version,
+            metrics[SELECTION_METRIC],
+            SELECTION_METRIC,
+        )
+
+        # Resumo do run para ser lido fora do MLflow (ex.: CI ou relatório)
+        metrics_path = project_root / "outputs" / "metrics.json"
+        print(f"10. A guardar as métricas em: {metrics_path}")
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(metrics_path, "w") as f:
+            json.dump(
+                {
+                    "run_id": run.info.run_id,
+                    "model_version": model_info.registered_model_version,
+                    "test_macro_f1": metrics["test_f1_macro"],
+                    "is_champion": is_champion,
+                },
+                f,
+                indent=2,
+            )
     print("Sucesso! O teu pipeline está pronto para Produção.")
 
 
