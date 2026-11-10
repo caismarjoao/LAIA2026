@@ -1,0 +1,5 @@
+
+services:
+  inference:
+    image: ${INFERENCE_IMAGE:?INFERENCE_IMAGE is required}
+    pull_policy: never

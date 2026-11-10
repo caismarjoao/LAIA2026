@@ -1,0 +1,6 @@
+
+# Actionlint configuration
+
+self-hosted-runner:
+  labels:
+    - mlflow-vm
