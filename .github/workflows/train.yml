@@ -4,23 +4,27 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["src/**", "requirements.txt", "Dockerfile.train"]
+    paths:
+      - "src/**"
+      - "requirements-*.txt"
+      - "docker/Dockerfile.training"
+      - ".github/workflows/train.yml"
 
 jobs:
   train:
     runs-on: [self-hosted, mlflow-vm]
     steps:
       - name: Checkout do código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build da imagem de treino
-        run: docker build -f Dockerfile.train -t flight-train:${{ github.sha }} .
+        run: docker build -f docker/Dockerfile.training -t flight-train:${{ github.sha }} .
 
       - name: Pré-processamento
         run: |
           docker run --rm \
             -v /home/admin/data:/app/data \
-            flight-train:${{ github.sha }} src/data/preprocessing_pipeline.py
+            flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
 
       - name: Treino
         run: |
@@ -32,7 +36,7 @@ jobs:
             -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
-            flight-train:${{ github.sha }} src/models/train_model.py
+            flight-train:${{ github.sha }} python -m src.models.train_model
 
       - name: Guardar artefactos
         uses: actions/upload-artifact@v4

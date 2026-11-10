@@ -1,2 +1,3 @@
 -r requirements-model.txt
 pyarrow==21.0.0
+mlflow==3.18
