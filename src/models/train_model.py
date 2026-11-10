@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import pandas as pd
@@ -80,6 +81,7 @@ def log_evaluation(y_test, y_pred):
     )
     mlflow.log_text(matrix.to_csv(), "evaluation/confusion_matrix.csv")
     mlflow.log_dict(report, "evaluation/classification_report.json")
+    return metrics
 
 
 def main():
@@ -163,7 +165,7 @@ def main():
         steps=[("preprocessor", preprocessor), ("classifier", rf_model)]
     )
 
-    with mlflow.start_run(run_name="random_forest_baseline"):
+    with mlflow.start_run(run_name="random_forest_baseline") as run:
         mlflow.log_params(
             {
                 **rf_model.get_params(),
@@ -197,7 +199,7 @@ def main():
         print(f"Accuracy: {acc:.2%}")
         print("\nRelatório Detalhado:")
         print(classification_report(y_test, y_pred))
-        log_evaluation(y_test, y_pred)
+        metrics = log_evaluation(y_test, y_pred)
 
         # 7. Exportar o modelo para a API (Membro 4)
         model_path = model_dir / "baseline_model.pkl"
@@ -206,7 +208,7 @@ def main():
 
         print("8. A registar o modelo no MLflow...")
         input_example = X_test.head(5)
-        mlflow.sklearn.log_model(
+        model_info = mlflow.sklearn.log_model(
             sk_model=pipeline,
             name="model",
             signature=infer_signature(input_example, pipeline.predict(input_example)),
@@ -215,6 +217,21 @@ def main():
             skops_trusted_types=SKOPS_TRUSTED_TYPES,
             registered_model_name=MLFLOW_REGISTERED_MODEL,
         )
+
+        # Resumo do run para ser lido fora do MLflow (ex.: CI ou relatório)
+        metrics_path = project_root / "outputs" / "metrics.json"
+        print(f"9. A guardar as métricas em: {metrics_path}")
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(metrics_path, "w") as f:
+            json.dump(
+                {
+                    "run_id": run.info.run_id,
+                    "model_version": model_info.registered_model_version,
+                    "test_macro_f1": metrics["test_f1_macro"],
+                },
+                f,
+                indent=2,
+            )
     print("Sucesso! O teu pipeline está pronto para Produção.")
 
 
