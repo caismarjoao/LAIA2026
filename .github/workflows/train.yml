@@ -40,7 +40,7 @@ jobs:
             flight-train:${{ github.sha }} python -m src.models.train_model
 
       - name: Guardar artefactos
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: training-outputs-${{ github.sha }}
           path: outputs/
