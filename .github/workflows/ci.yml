@@ -1,48 +1,79 @@
+
 name: CI Pipeline (Quality, Security & Tests)
 
 on:
   push:
+
   pull_request:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   quality-and-testing:
+    name: Quality, Security and Tests
     runs-on: ubuntu-latest
-    
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
 
-      - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+    steps:
+      # 1. Checkout repository
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      # 2. Set up Python
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-          cache: 'pip'
+          cache: pip
 
+      # 3. Install dependencies
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          # Instala todas as ferramentas e dependências a partir do ficheiro
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
 
+      # 4. Check formatting
       - name: Check Code Formatting (Black)
         run: |
           black --check src/ tests/
 
+      # 5. Linting
       - name: Code Linting (Flake8)
         run: |
-          # Falha a pipeline se houver erros críticos de sintaxe ou variáveis não definidas
-          flake8 src/ tests/ --count --select=E9,F63,F7,F82 --show-source --statistics
-          # Apenas avisa (não falha a pipeline) se houver linhas compridas ou funções complexas
-          flake8 src/ tests/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+          flake8 src/ tests/ \
+            --count \
+            --select=E9,F63,F7,F82 \
+            --show-source \
+            --statistics
 
+          flake8 src/ tests/ \
+            --count \
+            --exit-zero \
+            --max-complexity=10 \
+            --max-line-length=127 \
+            --statistics
+
+      # 6. Security analysis
       - name: Security Scan (Bandit)
         run: |
-          bandit -r src/ -c "pyproject.toml" --ignore-nosec || true
+          bandit -r src/ \
+            -c pyproject.toml \
+            --ignore-nosec || true
 
+      # 7. Automated tests
       - name: Run Tests & Coverage (Pytest)
         env:
-            PYTHONPATH: .
+          PYTHONPATH: .
         run: |
-          pytest tests/ --cov=src --cov-report=term-missing
+          python -m pytest tests/ \
+            --cov=src \
+            --cov-report=term-missing
+
+      # 8. Verify inference Docker image
+      - name: Verify Inference Docker Build
+        run: |
+          docker build \
+            -f docker/Dockerfile.inference \
+            -t flight-inference:ci .
