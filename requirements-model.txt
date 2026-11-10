@@ -1,6 +1,6 @@
 # Versions compativeis e IGUAIS em training e inference.
 # Ajusta se o teu clean_data.py utilizar outras bibliotecas.
-mlflow==3.16.1
+mlflow==3.18
 scikit-learn==1.7.2
 pandas==2.3.3
 numpy==2.3.4
