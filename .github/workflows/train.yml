@@ -1,0 +1,42 @@
+name: Train
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src/**", "requirements.txt", "Dockerfile.train"]
+
+jobs:
+  train:
+    runs-on: [self-hosted, mlflow-vm]
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Build da imagem de treino
+        run: docker build -f Dockerfile.train -t flight-train:${{ github.sha }} .
+
+      - name: Pré-processamento
+        run: |
+          docker run --rm \
+            -v /home/admin/data:/app/data \
+            flight-train:${{ github.sha }} src/data/preprocessing_pipeline.py
+
+      - name: Treino
+        run: |
+          mkdir -p outputs
+          docker run --rm --network host \
+            -v /home/admin/data:/app/data \
+            -v ${{ github.workspace }}/outputs:/app/outputs \
+            -e MLFLOW_TRACKING_URI=http://localhost:5000 \
+            -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
+            -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
+            -e GITHUB_SHA=${{ github.sha }} \
+            flight-train:${{ github.sha }} src/models/train_model.py
+
+      - name: Guardar artefactos
+        uses: actions/upload-artifact@v4
+        with:
+          name: training-outputs-${{ github.sha }}
+          path: outputs/
+          if-no-files-found: warn
