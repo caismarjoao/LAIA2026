@@ -34,7 +34,9 @@ load_dotenv()
 # Percentagem do conjunto de treino usada para treinar o modelo (o teste fica sempre completo)
 TRAIN_FRACTION = float(os.environ.get("TRAIN_FRACTION", "0.2"))
 if not 0 < TRAIN_FRACTION <= 1:
-    raise ValueError(f"TRAIN_FRACTION tem de estar entre 0 e 1, recebido {TRAIN_FRACTION}")
+    raise ValueError(
+        f"TRAIN_FRACTION tem de estar entre 0 e 1, recebido {TRAIN_FRACTION}"
+    )
 TEST_SIZE = 0.2
 RANDOM_STATE = 42
 
