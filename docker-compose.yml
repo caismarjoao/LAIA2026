@@ -26,6 +26,9 @@ services:
     restart: unless-stopped
 
   # Job one-shot. O dataset existe no host; nao vai para a imagem.
+  # Os valores podem ser mudados sem editar este ficheiro, pelo .env ou na linha de comando:
+  #   TRAIN_FRACTION=0.5 docker compose run --rm training
+  # Outro modelo: docker compose run --rm training python -m src.models.<script>
   training:
     profiles: ["jobs"]
     build:
@@ -34,7 +37,9 @@ services:
     environment:
       MLFLOW_TRACKING_URI: http://mlflow:5000
       MODEL_NAME: flight-delay-classifier
-      TRAIN_FRACTION: "0.2"
+      TRAIN_FRACTION: ${TRAIN_FRACTION:-0.2}
+      # Vazio = cada script de treino usa o seu experiment por defeito
+      MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-}
     volumes:
       - ./data/processed:/app/data/processed:ro
     depends_on:
