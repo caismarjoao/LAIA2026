@@ -44,3 +44,9 @@ jobs:
           name: training-outputs-${{ github.sha }}
           path: outputs/
           if-no-files-found: warn
+    
+      - name: Limpar imagem
+        if: always()
+        run: |
+          docker rmi flight-train:${{ github.sha }} || true
+          docker image prune -f
