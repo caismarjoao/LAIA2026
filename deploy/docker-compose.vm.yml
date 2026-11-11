@@ -2,4 +2,37 @@
 services:
   inference:
     image: ${INFERENCE_IMAGE:?INFERENCE_IMAGE is required}
-    pull_policy: never
+
+    container_name: flight-delay-inference
+
+    # MLflow runs directly on the VM via systemd
+    network_mode: host
+
+    restart: unless-stopped
+
+    environment:
+      MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+
+      MLFLOW_TRACKING_USERNAME: ${MLFLOW_TRACKING_USERNAME:?MLFLOW_TRACKING_USERNAME is required}
+
+      MLFLOW_TRACKING_PASSWORD: ${MLFLOW_TRACKING_PASSWORD:?MLFLOW_TRACKING_PASSWORD is required}
+
+      MODEL_NAME: flight-delay-classifier
+      MODEL_ALIAS: champion
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 60s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

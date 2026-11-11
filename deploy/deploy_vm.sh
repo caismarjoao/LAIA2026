@@ -1,63 +1,112 @@
 
 #!/usr/bin/env bash
+set -Eeuo pipefail
 
-set -euo pipefail
-
-# Required environment variables
+# Required configuration
 : "${IMAGE_REF:?IMAGE_REF is required}"
+: "${GHCR_TOKEN:?GHCR_TOKEN is required}"
+: "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+: "${GITHUB_ACTOR:?GITHUB_ACTOR is required}"
+: "${MLFLOW_TRACKING_USERNAME:?Missing MLflow username}"
+: "${MLFLOW_TRACKING_PASSWORD:?Missing MLflow password}"
 
-DEPLOY_DIR="${DEPLOY_DIR:-/opt/flight-delay-mlops}"
+EXPECTED_VM_IP="${EXPECTED_VM_IP:-10.17.0.237}"
+EXPECTED_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-inference"
 
-# Validate GHCR image reference
-if [[ ! "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]]; then
-    echo "Invalid image reference"
+# Only allow an immutable image from this repository
+if [[ ! "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9_.-]+/[a-z0-9_.-]+@sha256:[a-f0-9]{64}$ ]] ||
+   [[ "${IMAGE_REF%@sha256:*}" != "$EXPECTED_IMAGE" ]]; then
+    echo "ERROR: invalid GHCR image reference"
     exit 1
 fi
 
-# Go to project directory
-cd "$DEPLOY_DIR"
+# Ensure the runner is on the correct VM
+if ! hostname -I | tr ' ' '\n' | grep -Fxq "$EXPECTED_VM_IP"; then
+    echo "ERROR: runner is not on VM $EXPECTED_VM_IP"
+    exit 1
+fi
 
-# Check required configuration files
-test -f docker-compose.yml
-test -f deploy/docker-compose.vm.yml
+# The published image is linux/amd64
+if [[ "$(uname -m)" != "x86_64" ]]; then
+    echo "ERROR: incompatible VM architecture"
+    exit 1
+fi
 
-# Check Docker availability
 docker info > /dev/null
 
-# Set image to deploy
-export INFERENCE_IMAGE="$IMAGE_REF"
-
-COMPOSE_FILES=(
-    -f docker-compose.yml
-    -f deploy/docker-compose.vm.yml
+# Verify MLflow availability
+MLFLOW_STATUS=$(
+    curl --silent --show-error \
+         --output /dev/null \
+         --write-out '%{http_code}' \
+         --max-time 5 \
+         http://127.0.0.1:5000/health || true
 )
 
-echo "Downloading Docker image..."
+if [[ "$MLFLOW_STATUS" != "200" &&
+      "$MLFLOW_STATUS" != "401" ]]; then
+    echo "ERROR: MLflow is unavailable"
+    exit 1
+fi
 
-docker pull "$INFERENCE_IMAGE"
+# Persistent deployment configuration
+DEPLOY_DIR="${HOME}/flight-delay-inference"
+mkdir -p "$DEPLOY_DIR"
 
-echo "Validating Docker Compose configuration..."
+install -m 644 \
+    deploy/docker-compose.vm.yml \
+    "$DEPLOY_DIR/compose.yml"
 
-docker compose "${COMPOSE_FILES[@]}" config --quiet
+# Temporary Docker authentication
+DOCKER_CONFIG="$(mktemp -d)"
+export DOCKER_CONFIG
 
-echo "Deploying inference container..."
+cleanup() {
+    rm -rf -- "$DOCKER_CONFIG"
+}
+trap cleanup EXIT
 
-docker compose "${COMPOSE_FILES[@]}" up \
+echo "Logging in to GHCR..."
+
+printf '%s' "$GHCR_TOKEN" |
+    docker login ghcr.io \
+        --username "$GITHUB_ACTOR" \
+        --password-stdin > /dev/null
+
+echo "Pulling tested inference image..."
+docker pull "$IMAGE_REF"
+
+export INFERENCE_IMAGE="$IMAGE_REF"
+export COMPOSE_PROJECT_NAME="flight-delay-inference"
+
+COMPOSE=(
+    docker compose
+    -f "$DEPLOY_DIR/compose.yml"
+)
+
+echo "Validating Compose..."
+"${COMPOSE[@]}" config --quiet
+
+echo "Deploying inference..."
+"${COMPOSE[@]}" up \
     -d \
-    --no-deps \
     --no-build \
+    --no-deps \
     --force-recreate \
     inference
 
-echo "Checking inference health..."
-
 CONTAINER_ID=$(
-    docker compose "${COMPOSE_FILES[@]}" ps -q inference
+    "${COMPOSE[@]}" ps -q inference
 )
 
-test -n "$CONTAINER_ID"
+if [[ -z "$CONTAINER_ID" ]]; then
+    echo "ERROR: container was not created"
+    exit 1
+fi
 
-for attempt in $(seq 1 45); do
+echo "Checking inference health..."
+
+for attempt in $(seq 1 90); do
 
     STATUS=$(
         docker inspect \
@@ -65,31 +114,38 @@ for attempt in $(seq 1 45); do
             "$CONTAINER_ID"
     )
 
-    if [[ "$STATUS" == "healthy" || "$STATUS" == "running" ]]; then
+    if [[ "$STATUS" == "healthy" ]]; then
 
-        if curl \
-            --fail \
-            --silent \
-            --max-time 5 \
+        if curl --fail --silent --max-time 5 \
             http://127.0.0.1:8000/health \
             > /dev/null; then
 
-            echo "Inference deployment successful!"
+            # Save successful deployment reference
+            if [[ -f "$DEPLOY_DIR/current-image.txt" ]]; then
+                cp "$DEPLOY_DIR/current-image.txt" \
+                   "$DEPLOY_DIR/previous-image.txt"
+            fi
+
+            printf '%s\n' "$IMAGE_REF" \
+                > "$DEPLOY_DIR/current-image.txt"
+
+            echo "OK - Inference deployed successfully"
+            echo "Image: $IMAGE_REF"
             exit 0
         fi
     fi
 
-    if [[ "$STATUS" == "unhealthy" || "$STATUS" == "exited" ]]; then
-        echo "Inference container failed"
+    if [[ "$STATUS" == "unhealthy" ||
+          "$STATUS" == "exited" ]]; then
         break
     fi
 
-    sleep 3
+    sleep 2
 done
 
-echo "Deployment failed!"
+echo "ERROR: inference did not become healthy"
 
-docker compose "${COMPOSE_FILES[@]}" \
-    logs --tail=100 inference
+"${COMPOSE[@]}" ps -a
+"${COMPOSE[@]}" logs --tail=80 inference
 
 exit 1

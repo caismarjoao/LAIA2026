@@ -1,194 +1,32 @@
 
-name: CD - Inference Docker
-
-on:
-  # Automatically run after CI finishes
-  workflow_run:
-    workflows:
-      - "CI Pipeline (Quality, Security & Tests)"
-    types:
-      - completed
-    branches:
-      - main
-
-  # Allow manual deployment
-  workflow_dispatch:
-    inputs:
-      image_ref:
-        description: "Published image (ghcr.io/...@sha256:...)"
-        required: true
-        type: string
-
-permissions:
-  contents: read
-
-jobs:
-
-  # ==========================================
-  # JOB 1 - BUILD AND PUBLISH IMAGE
-  # ==========================================
-  publish:
-    name: Build and Publish Inference
-
-    # Publish only after successful CI on main
-    if: >-
-      ${{
-        github.event_name == 'workflow_run' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository
-      }}
-
-    runs-on: ubuntu-latest
-
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      # 1. Checkout the exact commit tested by CI
-      - name: Checkout Tested Commit
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          persist-credentials: false
-
-      # 2. Define Docker image name
-      - name: Define Image Name
-        id: image
-        shell: bash
-        run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-inference"
-          echo "name=$IMAGE" >> "$GITHUB_OUTPUT"
-
-      # 3. Configure Docker Buildx
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      # 4. Authenticate with GitHub Container Registry
-      - name: Login to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # 5. Build and publish Docker image
-      - name: Build and Push Docker Image
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./docker/Dockerfile.inference
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ steps.image.outputs.name }}:sha-${{ github.event.workflow_run.head_sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.event.workflow_run.head_sha }}
-
-      # 6. Display published image details
-      - name: Show Published Image
-        shell: bash
-        env:
-          IMAGE_NAME: ${{ steps.image.outputs.name }}
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          echo "Image: $IMAGE_NAME"
-          echo "Digest: $IMAGE_DIGEST"
-
-          echo "### Published Docker Image" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`$IMAGE_NAME@$IMAGE_DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
-
-  # ==========================================
-  # JOB 2 - MANUAL DEPLOYMENT
-  # ==========================================
-  deploy:
+  deploy-vm:
     name: Deploy Inference to VM
 
-    # Only manual executions from main
-    if: >-
-      ${{
-        github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/main'
-      }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
 
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, mlflow-vm]
+
     environment: production
 
     concurrency:
-      group: inference-production
+      group: flight-delay-inference-production
       cancel-in-progress: false
 
+    permissions:
+      contents: read
+      packages: read
+
     steps:
-      # 1. Checkout deployment scripts
       - name: Checkout Code
         uses: actions/checkout@v6
-        with:
-          persist-credentials: false
 
-      # 2. Validate image reference
-      - name: Validate Image Reference
+      - name: Deploy Inference to VM
         shell: bash
         env:
           IMAGE_REF: ${{ inputs.image_ref }}
-        run: |
-          set -euo pipefail
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+          EXPECTED_VM_IP: "10.17.0.237"
+        run: bash deploy/deploy_vm.sh
 
-          EXPECTED="ghcr.io/${GITHUB_REPOSITORY,,}-inference"
-
-          if [[ ! "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9_.-]+/[a-z0-9_.-]+-inference@sha256:[a-f0-9]{64}$ ]]; then
-            echo "Invalid Docker image reference"
-            exit 1
-          fi
-
-          if [[ "${IMAGE_REF%@sha256:*}" != "$EXPECTED" ]]; then
-            echo "Image does not belong to this repository"
-            exit 1
-          fi
-
-      # 3. Configure SSH
-      - name: Configure SSH
-        shell: bash
-        env:
-          SSH_KEY: ${{ secrets.VM_SSH_PRIVATE_KEY }}
-          KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-
-          test -n "$SSH_KEY"
-          test -n "$KNOWN_HOSTS"
-
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-
-          chmod 600 ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/known_hosts
-
-      # 4. Execute deployment remotely
-      - name: Deploy to Virtual Machine
-        shell: bash
-        env:
-          IMAGE_REF: ${{ inputs.image_ref }}
-          VM_HOST: ${{ vars.VM_HOST }}
-          VM_USER: ${{ vars.VM_USER }}
-          VM_PORT: ${{ vars.VM_SSH_PORT }}
-        run: |
-          set -euo pipefail
-
-          test -n "$VM_HOST"
-          test -n "$VM_USER"
-          test -n "$IMAGE_REF"
-
-          ssh \
-            -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes \
-            -p "${VM_PORT:-22}" \
-            "${VM_USER}@${VM_HOST}" \
-            "IMAGE_REF='$IMAGE_REF' DEPLOY_DIR='/opt/flight-delay-mlops' bash -s" \
-            < deploy/deploy_vm.sh
