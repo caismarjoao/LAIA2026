@@ -9,4 +9,6 @@ models/*.pkl
 mlruns/
 venv/
 .venv/
-
+create_issues.py
+delete_issues.py
+edit_issues.py
