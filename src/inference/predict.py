@@ -1,51 +1,58 @@
 """Pure inference, independent from HTTP, Docker and the MLflow API."""
 
+import numpy as np
 import pandas as pd
 
 from src.data.clean_data import numeric_features
+from src.inference.schemas import CLASS_LABELS
+
+AIRPORT_ID_COLUMNS = ("ORIGIN_AIRPORT_ID", "DEST_AIRPORT_ID")
 
 
-def predict_flights(model, flights: list[dict]) -> list[dict]:
-    if not flights:
-        raise ValueError("At least one flight is required")
+def build_model_input(model, flights: list[dict]) -> pd.DataFrame:
+    """Build the DataFrame with the same columns/dtypes used in training.
+
+    Missing values (None) become NaN so the pipeline imputers handle them.
+    """
     if not hasattr(model, "feature_names_in_"):
         raise RuntimeError("Trained pipeline has no feature_names_in_")
 
     features = list(model.feature_names_in_)
-    expected = set(features)
     for index, flight in enumerate(flights):
-        missing = sorted(expected - set(flight))
-        unexpected = sorted(set(flight) - expected)
-        if missing or unexpected:
-            raise ValueError(
-                f"Flight {index}: missing={missing}, unexpected={unexpected}"
-            )
+        missing = sorted(set(features) - set(flight))
+        if missing:
+            raise ValueError(f"Flight {index}: missing={missing}")
 
-    X = pd.DataFrame.from_records(flights)[features].copy()
+    X = pd.DataFrame.from_records(flights, columns=features)
     for col in numeric_features:
         if col in X.columns:
             X[col] = pd.to_numeric(X[col], errors="raise").astype("float32")
 
-    for col in ("ORIGIN_AIRPORT_ID", "DEST_AIRPORT_ID"):
+    # In training these are int32 and the encoder converts them to text ("10135").
+    # Keep Python ints in an object column so a missing value stays NaN instead
+    # of turning the whole column into float ("10135.0" would be an unseen value).
+    for col in AIRPORT_ID_COLUMNS:
         if col in X.columns:
-            values = pd.to_numeric(X[col], errors="raise")
-            if values.isna().any() or (values % 1 != 0).any():
-                raise ValueError(f"{col}: airport IDs must be integers")
-            X[col] = values.astype("int32")
+            X[col] = pd.Series(
+                [int(v) if pd.notna(v) else np.nan for v in X[col]],
+                index=X.index,
+                dtype=object,
+            )
+    return X
 
-    # The saved sklearn Pipeline applies fitted preprocessing automatically.
+
+def predict_flights(model, flights: list[dict]) -> list[str]:
+    """Return one delay category per flight, in the same order as the input."""
+    if not flights:
+        return []
+
+    X = build_model_input(model, flights)
+    # The saved sklearn Pipeline applies the fitted preprocessing automatically.
     predicted = model.predict(X)
-    probabilities = model.predict_proba(X)
-    labels = model.classes_
-    if len(predicted) != len(flights) or len(probabilities) != len(flights):
+    if len(predicted) != len(flights):
         raise RuntimeError("Model prediction count does not match request count")
 
-    return [
-        {
-            "predicted_delay_class": int(pred),
-            "probabilities": {
-                str(int(label)): float(prob) for label, prob in zip(labels, proba)
-            },
-        }
-        for pred, proba in zip(predicted, probabilities)
-    ]
+    try:
+        return [CLASS_LABELS[int(label)] for label in predicted]
+    except KeyError as exc:
+        raise RuntimeError(f"Model returned an unknown class: {exc}") from exc
