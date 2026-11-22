@@ -1,67 +1,109 @@
-# API contract (PROVISIONAL — verify against the official evaluator specification)
+# API contract — `POST /classify`
 
-This document describes the **current** FastAPI `/classify` implementation. The official evaluator contract has not yet been provided, so the request and response formats are not guaranteed to match it.
+Implements the inference endpoint required by the assignment specification
+**mlops_project_flight.v1.1** (section 3.B). Code: [`schemas.py`](schemas.py),
+[`predict.py`](predict.py), [`api.py`](api.py).
 
-## Request: POST /classify
+## Request
 
-- JSON `Content-Type: application/json`
-- Exactly one top-level key: `flights`
-- `flights`: nonempty list (maximum 1000) of flight objects, each containing **all 12 fields**:
-  - `YEAR`: integer, 1900..2100
-  - `QUARTER`: integer, 1..4, consistent with `MONTH`
-  - `MONTH`: integer, 1..12
-  - `DAY_OF_MONTH`: integer, valid calendar day
-  - `DAY_OF_WEEK`: integer, 1..7 (Monday=1), consistent with the date
-  - `OP_CARRIER_FL_NUM`: positive integer
-  - `CRS_DEP_TIME`: integer HHMM, 0000..2359, valid minutes
-  - `DISTANCE`: positive number, <= 50000
-  - `OP_UNIQUE_CARRIER`: 2–3 uppercase alphanumeric characters
-  - `TAIL_NUM`: nonempty string, maximum 20 characters
-  - `ORIGIN_AIRPORT_ID`: positive integer
-  - `DEST_AIRPORT_ID`: positive integer
-- Missing or extra fields, nulls, incorrectly typed values and post-departure fields are rejected.
+`Content-Type: application/json`, body is a JSON object with an `instances` array.
+Each instance is a **raw BTS flight record** using the original BTS column names.
 
 ```json
 {
-  "flights": [{
-    "YEAR": 2025, "QUARTER": 2, "MONTH": 6, "DAY_OF_MONTH": 15,
-    "DAY_OF_WEEK": 7, "OP_CARRIER_FL_NUM": 1234,
-    "CRS_DEP_TIME": 1430, "DISTANCE": 600.0,
-    "OP_UNIQUE_CARRIER": "AA", "TAIL_NUM": "N123AA",
-    "ORIGIN_AIRPORT_ID": 10135, "DEST_AIRPORT_ID": 10397
-  }]
+  "instances": [
+    {
+      "FL_DATE": "2025-05-15",
+      "OP_UNIQUE_CARRIER": "AA",
+      "TAIL_NUM": "N101NN",
+      "OP_CARRIER_FL_NUM": 1234,
+      "ORIGIN_AIRPORT_ID": 12892,
+      "DEST_AIRPORT_ID": 13303,
+      "CRS_DEP_TIME": 830,
+      "DISTANCE": 2342.0
+    },
+    {
+      "FL_DATE": "2025-05-16",
+      "OP_UNIQUE_CARRIER": "DL",
+      "...": "..."
+    }
+  ]
 }
 ```
 
-## Success response: 200 JSON
+### Fields used by the model
+
+| Field | Type | Rule | If missing / null |
+|---|---|---|---|
+| `FL_DATE` | date string | `YYYY-MM-DD` or `M/D/YYYY[ hh:mm:ss AM]` | **422**, unless `YEAR`, `MONTH`, `DAY_OF_MONTH` are sent |
+| `OP_UNIQUE_CARRIER` | string | 1–10 chars, upper-cased | imputed (`UNKNOWN`) |
+| `TAIL_NUM` | string | 1–20 chars, upper-cased | imputed (`UNKNOWN`) |
+| `OP_CARRIER_FL_NUM` | integer | > 0 | imputed (median) |
+| `ORIGIN_AIRPORT_ID` | integer | > 0 | imputed (`UNKNOWN`) |
+| `DEST_AIRPORT_ID` | integer | > 0 | imputed (`UNKNOWN`) |
+| `CRS_DEP_TIME` | integer HHMM | 0000–2359, minutes < 60 | imputed (median) |
+| `DISTANCE` | number | > 0, ≤ 50000 | imputed (median) |
+
+`YEAR`, `QUARTER`, `MONTH`, `DAY_OF_MONTH` and `DAY_OF_WEEK` (Monday = 1) are
+**derived from `FL_DATE`**. If they are also sent, `FL_DATE` takes precedence.
+
+### Input handling rules
+
+- **Extra fields are ignored**, not rejected. Raw BTS records contain columns the
+  model does not use (`ORIGIN`, `CRS_ARR_TIME`, ...). Only the 12 features in
+  `MODEL_FEATURES` are passed to the model, so post-departure fields such as
+  `DEP_DELAY` or `ARR_DELAY` can never reach it, even if sent.
+- **Unseen categorical values** (new carrier, airport or tail number) are accepted;
+  the encoders handle them (`handle_unknown`).
+- **Missing values** (absent key, `null` or `""`) are imputed by the trained pipeline.
+- **Numeric strings are coerced** (`"1430"` → `1430`); non-numeric text is rejected.
+- **Batch size**: 0 to 10 000 instances per request. An empty array is valid.
+
+## Success response: `200`
 
 ```json
 {
-  "predictions": [{
-    "predicted_delay_class": 2,
-    "probabilities": {"0": 0.12, "1": 0.23, "2": 0.65}
-  }]
+  "classifications": ["moderate_delay", "on_time"]
 }
 ```
 
-- One prediction per input flight, in the same order.
-- `predicted_delay_class` is an integer; the classes depend on the trained model.
-- Probabilities are finite values between 0 and 1, sum to approximately 1 and include the predicted class.
-- Example probabilities are illustrative.
+- Exactly **one category per instance, in the same order** as the input.
+- Possible values: `on_time`, `moderate_delay`, `severe_delay`.
+
+| Category | Arrival delay | Model class |
+|---|---|---|
+| `on_time` | < 15 min | 0 |
+| `moderate_delay` | ≥ 15 and < 60 min | 1 |
+| `severe_delay` | ≥ 60 min | 2 |
 
 ## Errors
 
-- **422**: malformed JSON, invalid values/types, missing or extra fields.
-- **500**: inference failure or invalid model output (`{"detail": "Inference failed"}`).
-- **Startup failure**: the model cannot be loaded or its features do not match the API schema.
+| Status | When | Body |
+|---|---|---|
+| **422** | Malformed JSON, missing `instances`, `instances` not a list, more than 10 000 instances, a record that is not an object, invalid value (bad date, negative distance, invalid HHMM, wrong type), no date information | FastAPI validation error. `detail[].loc` points to the record and field, e.g. `["body", "instances", 3, "DISTANCE"]` |
+| **500** | Inference failure or invalid model output (unknown class, wrong count) | `{"detail": "Inference failed"}` |
 
-## Model and data leakage
+If one instance is invalid the whole request is rejected with 422, so that the
+response always has one classification per input record.
 
-- The API loads the approved (`champion`) pipeline from MLflow. Its preprocessing runs automatically during inference.
-- Only pre-departure features may be used. `TAIL_NUM` must be verified as available at prediction time; otherwise the input contract and model need revising.
+## Startup checks
 
-## Before external evaluation
+The API loads the model with alias `champion` from the MLflow Model Registry
+(`MODEL_NAME`, `MODEL_ALIAS`) and refuses to start
+([`contract.py`](contract.py)) if:
 
-1. Confirm exact input fields, JSON structure and response keys in the **official** specification.
-2. Check that all 12 model features are allowed and available before departure.
-3. Run `python -m pytest -q` and test `POST /classify` with the Docker API.
+- the model's features differ from `MODEL_FEATURES`;
+- the model uses post-departure / target fields;
+- the model has a class without a category name.
+
+## Other endpoints
+
+- `GET /health` → `{"status": "ok", "model": {"name", "alias", "version"}}`
+- `GET /features` → features expected by the loaded model
+
+## Verification
+
+```bash
+python -m pytest -q                                              # unit + contract tests
+INFERENCE_URL=http://10.17.0.237:8000 python -m scripts.smoke_test  # deployed endpoint (VPN)
+```

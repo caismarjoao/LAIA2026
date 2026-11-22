@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from src.inference.contract import assert_model_contract
 from src.inference.model_loader import load_registered_model
 from src.inference.predict import predict_flights
-from src.inference.schemas import PredictionRequest, PredictionResponse
+from src.inference.schemas import ClassifyRequest, ClassifyResponse
 
 logger = logging.getLogger(__name__)
 
@@ -38,16 +38,15 @@ def features(request: Request):
     return {"required_features": list(request.app.state.model.feature_names_in_)}
 
 
-@app.post("/classify", response_model=PredictionResponse)
-@app.post("/predict", response_model=PredictionResponse, include_in_schema=False)
-def classify(payload: PredictionRequest, request: Request):
+@app.post("/classify", response_model=ClassifyResponse)
+def classify(payload: ClassifyRequest, request: Request):
     # FastAPI/Pydantic returns 422 before this function for malformed input.
-    flights = [flight.model_dump() for flight in payload.flights]
+    flights = [instance.to_model_features() for instance in payload.instances]
     try:
-        results = predict_flights(request.app.state.model, flights)
+        labels = predict_flights(request.app.state.model, flights)
         # Explicit output validation. Invalid model output is a SERVER error.
-        response = PredictionResponse.model_validate({"predictions": results})
-        if len(response.predictions) != len(flights):
+        response = ClassifyResponse(classifications=labels)
+        if len(response.classifications) != len(flights):
             raise ValueError("Wrong output count")
         return response
     except (ValueError, TypeError, RuntimeError, ValidationError):

@@ -1,10 +1,10 @@
 """Fail fast if the shipped model and the published API contract disagree.
 
-The allowlist (FlightInput fields) is the critical anti-leakage mechanism:
-the endpoint cannot consume any other flight attributes.
+The allowlist (MODEL_FEATURES) is the critical anti-leakage mechanism:
+the endpoint cannot pass any other flight attributes to the model.
 """
 
-from src.inference.schemas import FlightInput
+from src.inference.schemas import CLASS_LABELS, MODEL_FEATURES
 
 # Post-departure, outcome, and target fields are prohibited in the input.
 # Expand this list if your actual dataset uses other leakage-prone names.
@@ -43,7 +43,7 @@ def assert_model_contract(model):
         )
 
     actual = list(model.feature_names_in_)
-    expected = list(FlightInput.model_fields)
+    expected = list(MODEL_FEATURES)
     forbidden = sorted(set(actual) & LEAKAGE_FEATURES)
     if forbidden:
         raise RuntimeError(
@@ -58,4 +58,13 @@ def assert_model_contract(model):
             f"model_only={missing_in_api}, api_only={missing_in_model}, "
             f"duplicate_model_fields={len(actual) != len(set(actual))}. "
             "Update schemas.py for the official specification and retrain if needed."
+        )
+
+    classes = getattr(model, "classes_", None)
+    if classes is None:
+        raise RuntimeError("Model is missing classes_ (cannot map to categories)")
+    unknown = sorted({int(c) for c in classes} - set(CLASS_LABELS))
+    if unknown:
+        raise RuntimeError(
+            f"Model classes {unknown} have no category name in CLASS_LABELS"
         )

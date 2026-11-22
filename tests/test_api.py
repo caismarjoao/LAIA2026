@@ -1,4 +1,4 @@
-"""HTTP contract tests. No Docker or MLflow server needed."""
+"""HTTP contract tests (spec mlops_project_flight.v1.1). No Docker or MLflow needed."""
 
 import numpy as np
 import pytest
@@ -6,112 +6,216 @@ from fastapi.testclient import TestClient
 
 import src.inference.api as api_module
 from src.inference.contract import assert_model_contract
-from src.inference.schemas import FlightInput
+from src.inference.schemas import MODEL_FEATURES
 
-FLIGHT = {
-    "YEAR": 2025,
-    "MONTH": 6,
-    "DAY_OF_MONTH": 15,
-    "DAY_OF_WEEK": 7,
-    "QUARTER": 2,
-    "CRS_DEP_TIME": 1430,
-    "DISTANCE": 600.0,
+# A raw BTS record as the evaluator would send it: original column names,
+# FL_DATE instead of our derived calendar columns, plus columns we do not use.
+INSTANCE = {
+    "FL_DATE": "2025-06-15",
     "OP_UNIQUE_CARRIER": "AA",
-    "OP_CARRIER_FL_NUM": 1234,
     "TAIL_NUM": "N123AA",
+    "OP_CARRIER_FL_NUM": 1234,
     "ORIGIN_AIRPORT_ID": 10135,
+    "ORIGIN": "ABE",
     "DEST_AIRPORT_ID": 10397,
+    "DEST": "ATL",
+    "CRS_DEP_TIME": 1430,
+    "CRS_ARR_TIME": 1645,
+    "CRS_ELAPSED_TIME": 135.0,
+    "DISTANCE": 600.0,
 }
 
 
 class FakeModel:
-    feature_names_in_ = np.array(list(FlightInput.model_fields))
-    classes_ = np.array([0, 1])
+    """Predicts the class from DISTANCE so the output order can be checked."""
+
+    feature_names_in_ = np.array(MODEL_FEATURES)
+    classes_ = np.array([0, 1, 2])
+
+    def __init__(self):
+        self.last_X = None
 
     def predict(self, X):
-        return np.full(len(X), 1)
-
-    def predict_proba(self, X):
-        return np.tile([0.2, 0.8], (len(X), 1))
+        self.last_X = X
+        return np.array([int(d) % 3 if d == d else 0 for d in X["DISTANCE"]])
 
 
 @pytest.fixture
-def client(monkeypatch):
+def model():
+    return FakeModel()
+
+
+@pytest.fixture
+def client(monkeypatch, model):
     monkeypatch.setattr(
         api_module,
         "load_registered_model",
-        lambda: (
-            FakeModel(),
-            {"name": "test-model", "alias": "champion", "version": "1"},
-        ),
+        lambda: (model, {"name": "test-model", "alias": "champion", "version": "1"}),
     )
     with TestClient(api_module.app) as test_client:
         yield test_client
 
 
-def post(client, flight):
-    return client.post("/classify", json={"flights": [flight]})
+def classify(client, *instances):
+    return client.post("/classify", json={"instances": list(instances)})
 
 
-def test_valid_json_and_response_schema(client):
-    response = post(client, FLIGHT)
+# ---------- Valid requests ----------
+
+
+def test_response_format_matches_spec(client):
+    response = classify(client, INSTANCE)
     assert response.status_code == 200, response.text
-    assert response.json() == {
-        "predictions": [
-            {
-                "predicted_delay_class": 1,
-                "probabilities": {"0": 0.2, "1": 0.8},
-            }
-        ]
-    }
+    assert response.json() == {"classifications": ["on_time"]}  # 600 % 3 == 0
     assert client.get("/health").json()["status"] == "ok"
-    assert set(client.get("/features").json()["required_features"]) == set(FLIGHT)
 
 
-def test_multi_flight_batch(client):
-    response = client.post("/classify", json={"flights": [FLIGHT, FLIGHT]})
+def test_batch_preserves_input_order(client):
+    distances = [601, 600, 602, 602, 601, 600]  # -> classes 1, 0, 2, 2, 1, 0
+    body = [{**INSTANCE, "DISTANCE": d} for d in distances]
+    response = classify(client, *body)
+    assert response.status_code == 200, response.text
+    assert response.json()["classifications"] == [
+        "moderate_delay",
+        "on_time",
+        "severe_delay",
+        "severe_delay",
+        "moderate_delay",
+        "on_time",
+    ]
+
+
+def test_large_batch(client):
+    response = classify(client, *[INSTANCE] * 5000)
     assert response.status_code == 200
-    assert len(response.json()["predictions"]) == 2
+    assert len(response.json()["classifications"]) == 5000
+
+
+def test_empty_instances_returns_empty_list(client):
+    response = classify(client)
+    assert response.status_code == 200
+    assert response.json() == {"classifications": []}
+
+
+def test_calendar_features_derived_from_fl_date(client, model):
+    assert classify(client, INSTANCE).status_code == 200
+    row = model.last_X.iloc[0]
+    # 2025-06-15 is a Sunday -> DAY_OF_WEEK 7 (BTS convention, Monday=1)
+    assert (row["YEAR"], row["QUARTER"], row["MONTH"]) == (2025, 2, 6)
+    assert (row["DAY_OF_MONTH"], row["DAY_OF_WEEK"]) == (15, 7)
+    assert list(model.last_X.columns) == MODEL_FEATURES
+
+
+def test_fl_date_overrides_inconsistent_calendar_columns(client, model):
+    instance = {**INSTANCE, "MONTH": 1, "DAY_OF_WEEK": 3, "QUARTER": 1}
+    assert classify(client, instance).status_code == 200
+    row = model.last_X.iloc[0]
+    assert (row["MONTH"], row["DAY_OF_WEEK"], row["QUARTER"]) == (6, 7, 2)
+
+
+@pytest.mark.parametrize(
+    "fl_date", ["2025-06-15", "6/15/2025 12:00:00 AM", "6/15/2025", " 2025-06-15 "]
+)
+def test_bts_date_formats_accepted(client, fl_date):
+    assert classify(client, {**INSTANCE, "FL_DATE": fl_date}).status_code == 200
+
+
+def test_calendar_columns_without_fl_date(client, model):
+    instance = {k: v for k, v in INSTANCE.items() if k != "FL_DATE"}
+    instance.update({"YEAR": 2025, "MONTH": 6, "DAY_OF_MONTH": 15})
+    assert classify(client, instance).status_code == 200
+    assert model.last_X.iloc[0]["DAY_OF_WEEK"] == 7
+
+
+def test_extra_and_post_departure_fields_are_ignored(client, model):
+    instance = {**INSTANCE, "DEP_DELAY": 45, "ARR_DELAY": 60, "SOMETHING_NEW": "x"}
+    assert classify(client, instance).status_code == 200
+    assert "DEP_DELAY" not in model.last_X.columns
+    assert "ARR_DELAY" not in model.last_X.columns
+
+
+def test_unseen_categorical_values_accepted(client):
+    instance = {
+        **INSTANCE,
+        "OP_UNIQUE_CARRIER": "ZZ9",
+        "TAIL_NUM": "N0NEW",
+        "ORIGIN_AIRPORT_ID": 99999,
+    }
+    assert classify(client, instance).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["TAIL_NUM", "DISTANCE", "OP_UNIQUE_CARRIER", "ORIGIN_AIRPORT_ID", "CRS_DEP_TIME"],
+)
+def test_missing_or_null_feature_is_imputed(client, model, missing):
+    without = {k: v for k, v in INSTANCE.items() if k != missing}
+    assert classify(client, without).status_code == 200
+    assert classify(client, {**INSTANCE, missing: None}).status_code == 200
+
+
+def test_blank_strings_treated_as_missing(client, model):
+    assert classify(client, {**INSTANCE, "TAIL_NUM": ""}).status_code == 200
+    assert model.last_X.iloc[0]["TAIL_NUM"] is None
+
+
+def test_numeric_strings_are_coerced(client, model):
+    instance = {**INSTANCE, "DISTANCE": "600", "CRS_DEP_TIME": "1430"}
+    assert classify(client, instance).status_code == 200
+    assert model.last_X.iloc[0]["CRS_DEP_TIME"] == 1430
+
+
+def test_airport_ids_keep_integer_text_form(client, model):
+    # Training encodes "10135"; a float column would produce "10135.0" (unseen).
+    batch = [INSTANCE, {**INSTANCE, "ORIGIN_AIRPORT_ID": None}]
+    assert classify(client, *batch).status_code == 200
+    assert model.last_X["ORIGIN_AIRPORT_ID"].iloc[0] == 10135
+    assert str(model.last_X["ORIGIN_AIRPORT_ID"].iloc[0]) == "10135"
+
+
+# ---------- Invalid requests -> 422 with a meaningful message ----------
 
 
 @pytest.mark.parametrize(
     "change",
     [
-        {"MONTH": 13},
-        {"MONTH": True},
-        {"YEAR": "2025"},
-        {"DAY_OF_MONTH": 32},
+        {"FL_DATE": "2025-02-30"},
+        {"FL_DATE": "not-a-date"},
         {"CRS_DEP_TIME": 1260},
-        {"CRS_DEP_TIME": "1430"},
+        {"CRS_DEP_TIME": 2500},
+        {"CRS_DEP_TIME": "abc"},
         {"DISTANCE": -50.0},
-        {"DISTANCE": "600"},
-        {"DISTANCE": None},
-        {"OP_UNIQUE_CARRIER": ""},
-        {"ORIGIN_AIRPORT_ID": 10135.0},
+        {"DISTANCE": "far"},
         {"ORIGIN_AIRPORT_ID": -2},
-        {"DEP_DELAY": 20},  # future information must not enter the request
+        {"ORIGIN_AIRPORT_ID": 10135.5},
+        {"OP_CARRIER_FL_NUM": 0},
     ],
 )
-def test_invalid_flight_rejected_with_422(client, change):
-    flight = {**FLIGHT, **change}
-    response = post(client, flight)
+def test_invalid_value_rejected_with_422(client, change):
+    response = classify(client, INSTANCE, {**INSTANCE, **change})
     assert response.status_code == 422, response.text
-    assert "detail" in response.json()
+    # The error points to the offending record (index 1) and field.
+    locations = [error["loc"] for error in response.json()["detail"]]
+    assert any(loc[:3] == ["body", "instances", 1] for loc in locations), locations
 
 
-def test_missing_feature(client):
-    flight = {k: v for k, v in FLIGHT.items() if k != "MONTH"}
-    assert post(client, flight).status_code == 422
-
-
-def test_invalid_calendar_date(client):
-    flight = {**FLIGHT, "MONTH": 2, "DAY_OF_MONTH": 30}
-    assert post(client, flight).status_code == 422
+def test_no_date_information_rejected(client):
+    instance = {k: v for k, v in INSTANCE.items() if k != "FL_DATE"}
+    response = classify(client, instance)
+    assert response.status_code == 422
+    assert "FL_DATE" in response.text
 
 
 @pytest.mark.parametrize(
     "body",
-    [{}, {"flights": []}, {"flights": [{}]}, {"flights": [None]}, [FLIGHT], FLIGHT],
+    [
+        {},
+        {"flights": [INSTANCE]},
+        {"instances": INSTANCE},
+        {"instances": [None]},
+        {"instances": ["text"]},
+        [INSTANCE],
+    ],
 )
 def test_wrong_envelope(client, body):
     assert client.post("/classify", json=body).status_code == 422
@@ -120,53 +224,58 @@ def test_wrong_envelope(client, body):
 def test_invalid_json_rejected(client):
     response = client.post(
         "/classify",
-        content=b'{"flights": [',
+        content=b'{"instances": [',
         headers={"Content-Type": "application/json"},
     )
     assert response.status_code == 422
 
 
-def test_incorrect_content_type_rejected(client):
-    response = client.post(
-        "/classify", content="not-json", headers={"Content-Type": "text/plain"}
-    )
-    assert response.status_code == 422
+def test_too_many_instances_rejected(client):
+    assert classify(client, *[INSTANCE] * 10_001).status_code == 422
 
 
-def test_output_validation_rejects_invalid_probabilities(client, monkeypatch):
-    def broken_predict(model, flights):
-        return [{"predicted_delay_class": 1, "probabilities": {"0": 0.6, "1": 0.7}}]
+# ---------- Server-side failures ----------
 
-    monkeypatch.setattr(api_module, "predict_flights", broken_predict)
-    response = post(client, FLIGHT)
+
+def test_unknown_model_class_returns_500(client, monkeypatch):
+    monkeypatch.setattr(FakeModel, "predict", lambda self, X: np.full(len(X), 7))
+    response = classify(client, INSTANCE)
     assert response.status_code == 500
     assert response.json() == {"detail": "Inference failed"}
 
 
-def test_output_validation_rejects_wrong_count(client, monkeypatch):
+def test_wrong_output_count_returns_500(client, monkeypatch):
     monkeypatch.setattr(api_module, "predict_flights", lambda model, flights: [])
-    response = post(client, FLIGHT)
-    assert response.status_code == 500
+    assert classify(client, INSTANCE).status_code == 500
+
+
+# ---------- Model/API contract checked at startup ----------
 
 
 def test_model_contract_detects_post_departure_features():
-    class WrongModel:
-        feature_names_in_ = [*FlightInput.model_fields, "DEP_DELAY"]
+    class WrongModel(FakeModel):
+        feature_names_in_ = [*MODEL_FEATURES, "DEP_DELAY"]
 
     with pytest.raises(RuntimeError, match="post-departure"):
         assert_model_contract(WrongModel())
 
 
 def test_model_contract_detects_missing_feature():
-    class WrongModel:
-        feature_names_in_ = [f for f in FlightInput.model_fields if f != "DISTANCE"]
+    class WrongModel(FakeModel):
+        feature_names_in_ = [f for f in MODEL_FEATURES if f != "DISTANCE"]
 
     with pytest.raises(RuntimeError, match="mismatch"):
         assert_model_contract(WrongModel())
 
 
+def test_model_contract_detects_unknown_class():
+    class WrongModel(FakeModel):
+        classes_ = np.array([0, 1, 2, 3])
+
+    with pytest.raises(RuntimeError, match="category name"):
+        assert_model_contract(WrongModel())
+
+
 def test_openapi_lists_classify(client):
     paths = client.get("/openapi.json").json()["paths"]
-    assert "/classify" in paths
     assert "post" in paths["/classify"]
-    assert "/predict" not in paths
