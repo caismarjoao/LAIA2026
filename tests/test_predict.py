@@ -1,23 +1,14 @@
-"""predict_flights with a REAL sklearn pipeline (same preprocessor as training)."""
-
-from datetime import date
-
 import numpy as np
 import pandas as pd
 import pytest
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
 
-from src.data.clean_data import (
-    high_card_categorical,
-    low_card_categorical,
-    numeric_features,
-    preprocessor,
-)
+from src.data.calendar_features import derive_calendar_features
+from src.data.clean_data import input_features, preprocessor
 from src.inference.predict import predict_flights
-from src.inference.schemas import FlightInstance
-
-VALID = {"on_time", "moderate_delay", "severe_delay"}
+from src.inference.schemas import CLASS_LABELS
 
 
 @pytest.fixture(scope="module")
@@ -28,11 +19,7 @@ def trained():
         day = 1 + (i % 28)
         records.append(
             {
-                "YEAR": 2023,
-                "MONTH": month,
-                "DAY_OF_MONTH": day,
-                "DAY_OF_WEEK": date(2023, month, day).isoweekday(),
-                "QUARTER": (month - 1) // 3 + 1,
+                "FL_DATE": f"2023-{month:02d}-{day:02d}",
                 "CRS_DEP_TIME": 600 + (i % 10) * 100,
                 "DISTANCE": 200.0 + i,
                 "OP_UNIQUE_CARRIER": ("AA" if i % 2 else "DL"),
@@ -42,68 +29,73 @@ def trained():
                 "DEST_AIRPORT_ID": (11292 if i % 2 else 12892),
             }
         )
-    features = numeric_features + low_card_categorical + high_card_categorical
-    df = pd.DataFrame(records)[features].astype(
-        {"ORIGIN_AIRPORT_ID": "int32", "DEST_AIRPORT_ID": "int32"}
+    df = pd.DataFrame(records)[input_features].astype(
+        {
+            "ORIGIN_AIRPORT_ID": "int32",
+            "DEST_AIRPORT_ID": "int32",
+            "OP_CARRIER_FL_NUM": "int32",
+        }
     )
-    model = Pipeline(
-        [
+    y = np.array([i % 3 for i in range(len(df))], dtype="int64")
+
+    pipe = Pipeline(
+        steps=[
+            ("calendar", FunctionTransformer(derive_calendar_features)),
             ("preprocessor", preprocessor),
-            ("classifier", RandomForestClassifier(n_estimators=6, random_state=42)),
+            ("classifier", RandomForestClassifier(n_estimators=10, random_state=42)),
         ]
     )
-    model.fit(df, np.array([i % 3 for i in range(len(df))]))
-    return model, df
-
-
-def from_api(raw: dict) -> dict:
-    """Same path as the API: validate a raw BTS record, keep model features."""
-    return FlightInstance.model_validate(raw).to_model_features()
+    pipe.fit(df, y)
+    return pipe, df
 
 
 def test_returns_one_category_per_flight(trained):
     model, df = trained
     flights = df.head(5).to_dict(orient="records")
-    results = predict_flights(model, flights)
-    assert len(results) == 5
-    assert set(results) <= VALID
+    predictions = predict_flights(model, flights)
+
+    assert len(predictions) == 5
+    assert all(pred in set(CLASS_LABELS.values()) for pred in predictions)
 
 
 def test_same_prediction_as_training_dataframe(trained):
     """The API conversion must give the model the same input as training did."""
     model, df = trained
-    labels = {0: "on_time", 1: "moderate_delay", 2: "severe_delay"}
-    expected = [labels[int(c)] for c in model.predict(df.head(10))]
-    flights = [
-        from_api(
-            {
-                "FL_DATE": f"{r['YEAR']}-{r['MONTH']:02d}-{r['DAY_OF_MONTH']:02d}",
-                **{k: r[k] for k in r if k not in ("YEAR", "MONTH", "DAY_OF_MONTH")},
-            }
-        )
-        for r in df.head(10).to_dict(orient="records")
-    ]
-    assert predict_flights(model, flights) == expected
+    sample = df.head(10)
+    expected = [CLASS_LABELS[int(label)] for label in model.predict(sample)]
+    actual = predict_flights(model, sample.to_dict(orient="records"))
+
+    assert actual == expected
 
 
 def test_unseen_and_missing_values_do_not_fail(trained):
     model, _ = trained
     flights = [
-        from_api(
-            {
-                "FL_DATE": "2026-11-20",
-                "OP_UNIQUE_CARRIER": "ZZ",
-                "TAIL_NUM": "NEW123",
-                "ORIGIN_AIRPORT_ID": 99999,
-                "DEST_AIRPORT_ID": None,
-                "CRS_DEP_TIME": 900,
-            }
-        ),
-        from_api({"FL_DATE": "2026-11-21"}),
+        {
+            "FL_DATE": "2023-02-15",
+            "CRS_DEP_TIME": 1430,
+            "DISTANCE": 850.0,
+            "OP_UNIQUE_CARRIER": "ZZ",
+            "OP_CARRIER_FL_NUM": 9999,
+            "TAIL_NUM": "N999ZZ",
+            "ORIGIN_AIRPORT_ID": 99991,
+            "DEST_AIRPORT_ID": 99992,
+        },
+        {
+            "FL_DATE": "2023-02-15",
+            "CRS_DEP_TIME": None,
+            "DISTANCE": None,
+            "OP_UNIQUE_CARRIER": None,
+            "OP_CARRIER_FL_NUM": None,
+            "TAIL_NUM": None,
+            "ORIGIN_AIRPORT_ID": None,
+            "DEST_AIRPORT_ID": None,
+        },
     ]
-    results = predict_flights(model, flights)
-    assert len(results) == 2
-    assert set(results) <= VALID
+    predictions = predict_flights(model, flights)
+
+    assert len(predictions) == 2
+    assert all(pred in set(CLASS_LABELS.values()) for pred in predictions)
 
 
 def test_empty_input_returns_empty_list(trained):

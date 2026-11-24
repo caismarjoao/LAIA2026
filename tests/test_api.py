@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import src.inference.api as api_module
 from src.inference.contract import assert_model_contract
 from src.inference.schemas import MODEL_FEATURES
+from src.data.calendar_features import derive_calendar_features
 
 # A raw BTS record as the evaluator would send it: original column names,
 # FL_DATE instead of our derived calendar columns, plus columns we do not use.
@@ -96,35 +97,41 @@ def test_empty_instances_returns_empty_list(client):
     assert response.status_code == 200
     assert response.json() == {"classifications": []}
 
-
-def test_calendar_features_derived_from_fl_date(client, model):
-    assert classify(client, INSTANCE).status_code == 200
-    row = model.last_X.iloc[0]
-    # 2025-06-15 is a Sunday -> DAY_OF_WEEK 7 (BTS convention, Monday=1)
-    assert (row["YEAR"], row["QUARTER"], row["MONTH"]) == (2025, 2, 6)
-    assert (row["DAY_OF_MONTH"], row["DAY_OF_WEEK"]) == (15, 7)
-    assert list(model.last_X.columns) == MODEL_FEATURES
-
-
-def test_fl_date_overrides_inconsistent_calendar_columns(client, model):
-    instance = {**INSTANCE, "MONTH": 1, "DAY_OF_WEEK": 3, "QUARTER": 1}
-    assert classify(client, instance).status_code == 200
-    row = model.last_X.iloc[0]
-    assert (row["MONTH"], row["DAY_OF_WEEK"], row["QUARTER"]) == (6, 7, 2)
-
-
 @pytest.mark.parametrize(
     "fl_date", ["2025-06-15", "6/15/2025 12:00:00 AM", "6/15/2025", " 2025-06-15 "]
 )
 def test_bts_date_formats_accepted(client, fl_date):
     assert classify(client, {**INSTANCE, "FL_DATE": fl_date}).status_code == 200
 
+def test_calendar_features_derived_from_fl_date(client, model):
+    assert classify(client, INSTANCE).status_code == 200
+    row = model.last_X.iloc[0]
+    assert row["FL_DATE"] == "2025-06-15"
+    assert "YEAR" not in model.last_X.columns
+
+    derived = derive_calendar_features(model.last_X).iloc[0]
+    # 2025-06-15 is a Sunday -> DAY_OF_WEEK 7 (BTS convention, Monday=1)
+    assert (derived["MONTH"], derived["DAY_OF_MONTH"], derived["DAY_OF_WEEK"]) == (6.0, 15.0, 7.0)
+
+
+def test_fl_date_overrides_inconsistent_calendar_columns(client, model):
+    instance = {**INSTANCE, "MONTH": 1, "DAY_OF_WEEK": 3, "QUARTER": 1}
+    assert classify(client, instance).status_code == 200
+    row = model.last_X.iloc[0]
+    assert row["FL_DATE"] == "2025-06-15"
+
+    derived = derive_calendar_features(model.last_X).iloc[0]
+    assert (derived["MONTH"], derived["DAY_OF_WEEK"]) == (6.0, 7.0)
+
 
 def test_calendar_columns_without_fl_date(client, model):
     instance = {k: v for k, v in INSTANCE.items() if k != "FL_DATE"}
     instance.update({"YEAR": 2025, "MONTH": 6, "DAY_OF_MONTH": 15})
     assert classify(client, instance).status_code == 200
-    assert model.last_X.iloc[0]["DAY_OF_WEEK"] == 7
+    assert model.last_X.iloc[0]["FL_DATE"] == "2025-06-15"
+
+    derived = derive_calendar_features(model.last_X).iloc[0]
+    assert derived["DAY_OF_WEEK"] == 7.0
 
 
 def test_extra_and_post_departure_fields_are_ignored(client, model):

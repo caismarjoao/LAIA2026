@@ -8,8 +8,9 @@ Design decisions:
   contain more columns than our model uses, so unknown keys are IGNORED (not
   rejected). Only MODEL_FEATURES ever reach the model, which is what prevents
   leakage: a DEP_DELAY sent by mistake is simply discarded.
-- FL_DATE is the source of truth for the calendar features. YEAR, QUARTER,
-  MONTH, DAY_OF_MONTH and DAY_OF_WEEK are derived from it.
+- FL_DATE is the source of truth for the calendar features. MONTH, DAY_OF_MONTH,
+  DAY_OF_WEEK and cyclical features are derived from it inside the pipeline,
+  while YEAR and QUARTER are excluded to avoid temporal drift (Issue #51).
 - Non-date features may be missing or null: the trained pipeline imputes them
   (median / "UNKNOWN"), so a single incomplete record does not fail the batch.
 - Values that ARE present must be valid. Wrong types or out-of-range values
@@ -21,20 +22,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-# Features the trained pipeline expects, in this order (see src/data/clean_data.py).
+# Features the trained pipeline expects, in this order (matches input_features in src/data/clean_data.py).
 MODEL_FEATURES = [
-    "YEAR",
-    "QUARTER",
-    "MONTH",
-    "DAY_OF_MONTH",
-    "DAY_OF_WEEK",
-    "OP_CARRIER_FL_NUM",
+    "FL_DATE",
     "CRS_DEP_TIME",
     "DISTANCE",
     "OP_UNIQUE_CARRIER",
     "TAIL_NUM",
     "ORIGIN_AIRPORT_ID",
     "DEST_AIRPORT_ID",
+    "OP_CARRIER_FL_NUM",
 ]
 
 # Model class index -> category name required by the specification.
@@ -117,6 +114,7 @@ class FlightInstance(BaseModel):
             raise ValueError("FL_DATE is required (or YEAR, MONTH and DAY_OF_MONTH)")
 
         # FL_DATE wins over any calendar columns that were also sent.
+        self.FL_DATE = flight_date
         self.YEAR = flight_date.year
         self.MONTH = flight_date.month
         self.DAY_OF_MONTH = flight_date.day
@@ -129,7 +127,7 @@ class FlightInstance(BaseModel):
 
     def to_model_features(self) -> dict:
         """Only the allowlisted model features; everything else is dropped."""
-        values = self.model_dump(include=set(MODEL_FEATURES))
+        values = self.model_dump(mode="json", include=set(MODEL_FEATURES))
         return {name: values[name] for name in MODEL_FEATURES}
 
 

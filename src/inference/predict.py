@@ -6,7 +6,7 @@ import pandas as pd
 from src.data.clean_data import numeric_features
 from src.inference.schemas import CLASS_LABELS
 
-AIRPORT_ID_COLUMNS = ("ORIGIN_AIRPORT_ID", "DEST_AIRPORT_ID")
+INTEGER_ID_COLUMNS = ("ORIGIN_AIRPORT_ID", "DEST_AIRPORT_ID", "OP_CARRIER_FL_NUM")
 
 
 def build_model_input(model, flights: list[dict]) -> pd.DataFrame:
@@ -31,7 +31,7 @@ def build_model_input(model, flights: list[dict]) -> pd.DataFrame:
     # In training these are int32 and the encoder converts them to text ("10135").
     # Keep Python ints in an object column so a missing value stays NaN instead
     # of turning the whole column into float ("10135.0" would be an unseen value).
-    for col in AIRPORT_ID_COLUMNS:
+    for col in INTEGER_ID_COLUMNS:
         if col in X.columns:
             X[col] = pd.Series(
                 [int(v) if pd.notna(v) else np.nan for v in X[col]],
