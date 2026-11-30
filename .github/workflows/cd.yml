@@ -11,7 +11,7 @@ on:
     branches:
       - main
 
-  # Manually deploy an already published image
+  # Manually deploy an already published image (e.g. rollback)
   workflow_dispatch:
     inputs:
       image_ref:
@@ -40,6 +40,10 @@ jobs:
       }}
 
     runs-on: ubuntu-latest
+
+    # Passed to the deploy job
+    outputs:
+      image_ref: ${{ steps.ref.outputs.image_ref }}
 
     permissions:
       contents: read
@@ -90,12 +94,15 @@ jobs:
 
       # Display immutable image reference
       - name: Show Published Image
+        id: ref
         shell: bash
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           IMAGE_REF="${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
 
           echo "Published image: $IMAGE_REF"
 
@@ -108,11 +115,19 @@ jobs:
   deploy:
     name: Deploy Inference to VM
 
-    # Only allow manual deployment from main
+    needs: publish
+
+    # Automatic: right after a successful publish from main.
+    # Manual: "Run workflow" on main with an image_ref (e.g. rollback).
+    # !cancelled() lets the manual path run although publish is skipped.
     if: >-
       ${{
-        github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/main'
+        !cancelled() && (
+          (github.event_name == 'workflow_run' &&
+           needs.publish.result == 'success') ||
+          (github.event_name == 'workflow_dispatch' &&
+           github.ref == 'refs/heads/main')
+        )
       }}
 
     # Execute directly on the project VM
@@ -133,13 +148,15 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v6
         with:
+          # Same commit the image was built from (automatic path)
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       # 2. Validate the published image reference
       - name: Validate Image Reference
         shell: bash
         env:
-          IMAGE_REF: ${{ inputs.image_ref }}
+          IMAGE_REF: ${{ inputs.image_ref || needs.publish.outputs.image_ref }}
         run: |
           set -euo pipefail
 
@@ -175,7 +192,7 @@ jobs:
       - name: Deploy Inference to VM
         shell: bash
         env:
-          IMAGE_REF: ${{ inputs.image_ref }}
+          IMAGE_REF: ${{ inputs.image_ref || needs.publish.outputs.image_ref }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
@@ -190,7 +207,7 @@ jobs:
         if: success()
         shell: bash
         env:
-          IMAGE_REF: ${{ inputs.image_ref }}
+          IMAGE_REF: ${{ inputs.image_ref || needs.publish.outputs.image_ref }}
         run: |
           echo "### Inference VM Deployment" >> "$GITHUB_STEP_SUMMARY"
           echo "Status: Success" >> "$GITHUB_STEP_SUMMARY"
