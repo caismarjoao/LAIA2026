@@ -105,5 +105,5 @@ The API loads the model with alias `champion` from the MLflow Model Registry
 
 ```bash
 python -m pytest -q                                              # unit + contract tests
-INFERENCE_URL=http://10.17.0.237:8000 python -m scripts.smoke_test  # deployed endpoint (VPN)
+INFERENCE_URL=http://10.17.0.220:8080 python -m scripts.smoke_test  # deployed endpoint (VPN)
 ```

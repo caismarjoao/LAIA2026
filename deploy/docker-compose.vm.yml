@@ -10,6 +10,10 @@ services:
 
     restart: unless-stopped
 
+    # Leaderboard reaches the VMs on 8080 (8000 is blocked on 10.17.0.x).
+    # With network_mode: host, "ports:" is ignored, so uvicorn binds 8080 itself.
+    command: ["uvicorn", "src.inference.api:app", "--host", "0.0.0.0", "--port", "8080"]
+
     environment:
       MLFLOW_TRACKING_URI: http://127.0.0.1:5000
 
@@ -25,7 +29,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"
       interval: 10s
       timeout: 6s
       retries: 12

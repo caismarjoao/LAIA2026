@@ -4,9 +4,9 @@ Como entrar na VM, confirmar que o MLflow está a correr, treinar o modelo e ver
 
 | | |
 |---|---|
-| **IP da VM** | `10.17.0.237` |
+| **IP da VM** | `10.17.0.220` |
 | **Entrar por SSH** | utilizador `admin`, password `<password>` |
-| **Dashboard do MLflow** | <http://10.17.0.237:5000>, utilizador `Admin`, password `<password>` |
+| **Dashboard do MLflow** | <http://10.17.0.220:5000>, utilizador `Admin`, password `<password>` |
 
 > **É preciso ter a VPN ligada para tudo o que está neste guia.** A VM só é acessível através da VPN. Sem ela, o SSH, o treino e o Dashboard ficam à espera até dar timeout.
 
@@ -17,7 +17,7 @@ Como entrar na VM, confirmar que o MLflow está a correr, treinar o modelo e ver
 Com a VPN ligada, abre um terminal e corre:
 
 ```bash
-ssh admin@10.17.0.237
+ssh admin@10.17.0.220
 ```
 
 Na primeira ligação aparece uma pergunta sobre a identidade do servidor: escreve `yes` e carrega em Enter.
@@ -97,7 +97,7 @@ cp .env.example .env
 Abre o `.env` e deixa-o assim, com a password real no lugar de `<password>`:
 
 ```env
-MLFLOW_TRACKING_URI=http://10.17.0.237:5000
+MLFLOW_TRACKING_URI=http://10.17.0.220:5000
 MLFLOW_TRACKING_USERNAME=Admin
 MLFLOW_TRACKING_PASSWORD=<password>
 DATA_PATH=.\data\processed\bts.parquet
@@ -130,7 +130,7 @@ python -m src.models.train
 Logo no início, confirma que a primeira linha mostra o IP da VM:
 
 ```text
-0. A ligar ao MLflow em http://10.17.0.237:5000...
+0. A ligar ao MLflow em http://10.17.0.220:5000...
 ```
 
 O treino terminou bem quando aparecer:
@@ -142,7 +142,7 @@ Sucesso! O teu pipeline está pronto para Produção.
 ## 5. Ver os resultados no Dashboard
 
 1. Liga a VPN.
-2. Abre <http://10.17.0.237:5000> no browser.
+2. Abre <http://10.17.0.220:5000> no browser.
 3. Quando for pedido o login, usa:
    - **Username:** `Admin` (com "A" maiúsculo)
    - **Password:** `<password>`

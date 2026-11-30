@@ -5,7 +5,7 @@ with FL_DATE and extra columns) and checks the responses.
 Only uses the Python standard library, so it runs anywhere:
 
   # Against the VM (VPN on):
-  INFERENCE_URL=http://10.17.0.237:8000 python -m scripts.smoke_test
+  INFERENCE_URL=http://10.17.0.220:8080 python -m scripts.smoke_test
   # Inside docker compose:
   docker compose run --rm training python -m scripts.smoke_test
 
