@@ -10,7 +10,7 @@ set -Eeuo pipefail
 : "${MLFLOW_TRACKING_USERNAME:?Missing MLflow username}"
 : "${MLFLOW_TRACKING_PASSWORD:?Missing MLflow password}"
 
-EXPECTED_VM_IP="${EXPECTED_VM_IP:-10.17.0.237}"
+EXPECTED_VM_IP="${EXPECTED_VM_IP:-10.17.0.220}"
 EXPECTED_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-inference"
 
 # Only allow an immutable image from this repository
@@ -117,7 +117,7 @@ for attempt in $(seq 1 90); do
     if [[ "$STATUS" == "healthy" ]]; then
 
         if curl --fail --silent --max-time 5 \
-            http://127.0.0.1:8000/health \
+            http://127.0.0.1:8080/health \
             > /dev/null; then
 
             # Save successful deployment reference

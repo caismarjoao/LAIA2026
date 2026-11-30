@@ -179,7 +179,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
-          EXPECTED_VM_IP: "10.17.0.237"
+          EXPECTED_VM_IP: "10.17.0.220"
         run: |
           set -euo pipefail
 
@@ -194,6 +194,6 @@ jobs:
         run: |
           echo "### Inference VM Deployment" >> "$GITHUB_STEP_SUMMARY"
           echo "Status: Success" >> "$GITHUB_STEP_SUMMARY"
-          echo "VM: 10.17.0.237" >> "$GITHUB_STEP_SUMMARY"
+          echo "VM: 10.17.0.220" >> "$GITHUB_STEP_SUMMARY"
           echo "Image: \`$IMAGE_REF\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Health: http://10.17.0.237:8000/health" >> "$GITHUB_STEP_SUMMARY"
+          echo "Health: http://10.17.0.220:8080/health" >> "$GITHUB_STEP_SUMMARY"
