@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 import src.inference.api as api_module
 from src.inference.contract import assert_model_contract
-from src.inference.schemas import MODEL_FEATURES
+from src.inference.schemas import LEGACY_MODEL_FEATURES, MODEL_FEATURES
 from src.data.calendar_features import derive_calendar_features
 
 # A raw BTS record as the evaluator would send it: original column names,
@@ -279,6 +279,27 @@ def test_model_contract_detects_missing_feature():
 
     with pytest.raises(RuntimeError, match="mismatch"):
         assert_model_contract(WrongModel())
+
+
+def test_legacy_champion_still_served(monkeypatch):
+    """A champion trained before #51 must keep working after the API is redeployed."""
+
+    class LegacyModel(FakeModel):
+        feature_names_in_ = np.array(LEGACY_MODEL_FEATURES)
+
+    legacy = LegacyModel()
+    monkeypatch.setattr(
+        api_module,
+        "load_registered_model",
+        lambda: (legacy, {"name": "test-model", "alias": "champion", "version": "1"}),
+    )
+    with TestClient(api_module.app) as legacy_client:
+        response = classify(legacy_client, INSTANCE)
+
+    assert response.status_code == 200, response.text
+    assert list(legacy.last_X.columns) == LEGACY_MODEL_FEATURES
+    row = legacy.last_X.iloc[0]
+    assert (row["YEAR"], row["QUARTER"], row["DAY_OF_WEEK"]) == (2025, 2, 7)
 
 
 def test_model_contract_detects_unknown_class():

@@ -34,6 +34,27 @@ MODEL_FEATURES = [
     "OP_CARRIER_FL_NUM",
 ]
 
+# Contract of models trained before Issue #51 (calendar columns instead of FL_DATE).
+# Kept so a new API image still serves the current champion until a retrained
+# model is promoted; remove once no registered champion uses it.
+LEGACY_MODEL_FEATURES = [
+    "YEAR",
+    "QUARTER",
+    "MONTH",
+    "DAY_OF_MONTH",
+    "DAY_OF_WEEK",
+    "OP_CARRIER_FL_NUM",
+    "CRS_DEP_TIME",
+    "DISTANCE",
+    "OP_UNIQUE_CARRIER",
+    "TAIL_NUM",
+    "ORIGIN_AIRPORT_ID",
+    "DEST_AIRPORT_ID",
+]
+
+SUPPORTED_FEATURE_CONTRACTS = (MODEL_FEATURES, LEGACY_MODEL_FEATURES)
+_ALL_FEATURES = list(dict.fromkeys(MODEL_FEATURES + LEGACY_MODEL_FEATURES))
+
 # Model class index -> category name required by the specification.
 # Thresholds (configs/datasets/bts_flights_config.yaml) match the spec:
 # <15 min, 15..59 min, >=60 min.
@@ -126,9 +147,12 @@ class FlightInstance(BaseModel):
         return self
 
     def to_model_features(self) -> dict:
-        """Only the allowlisted model features; everything else is dropped."""
-        values = self.model_dump(mode="json", include=set(MODEL_FEATURES))
-        return {name: values[name] for name in MODEL_FEATURES}
+        """Only the allowlisted features (all supported contracts); everything else is dropped.
+
+        The model then selects exactly the columns in its own feature_names_in_.
+        """
+        values = self.model_dump(mode="json", include=set(_ALL_FEATURES))
+        return {name: values[name] for name in _ALL_FEATURES}
 
 
 class ClassifyRequest(BaseModel):

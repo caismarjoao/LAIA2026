@@ -37,7 +37,7 @@ def derive_calendar_features(df: pd.DataFrame) -> pd.DataFrame:
     month = parsed.dt.month.astype("float32")
     day_of_month = parsed.dt.day.astype("float32")
     # ISO weekday: segunda-feira = 1, domingo = 7 (igual à convenção BTS)
-    day_of_week = (parsed.dt.dayofweek + 1).astype("float32")
+    day_of_week = (parsed.dt.day_of_week + 1).astype("float32")
 
     out["MONTH"] = month
     out["DAY_OF_MONTH"] = day_of_month
