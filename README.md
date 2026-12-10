@@ -65,7 +65,8 @@ flight-delay-prediction/
 ├── mlruns/                            # Histórico de experiências e métricas geradas pelo MLflow
 │
 ├── configs/
-│   └── config.yaml                    # Configurações do projeto, hiperparâmetros e caminhos
+│   ├── config.yaml                    # Configurações do projeto, hiperparâmetros e caminhos
+│   └── models.yaml                    # Modelos disponíveis e hiperparâmetros (escolhidos com MODEL_TYPE)
 │
 ├── docker-compose.yml                 # Configuração de múltiplos serviços Docker
 ├── requirements.txt                   # Dependências Python necessárias para executar o projeto

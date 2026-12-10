@@ -9,24 +9,25 @@ import pandas as pd
 import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from mlflow.models import infer_signature
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
     classification_report,
     confusion_matrix,
 )
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer
 from sklearn.utils.multiclass import unique_labels
 
-from src.data.calendar_features import derive_calendar_features
 from src.data.clean_data import (
     high_card_categorical,
     input_features,
     low_card_categorical,
     numeric_features,
-    preprocessor,
+)
+from src.models.model_factory import (
+    SKOPS_TRUSTED_TYPES,
+    build_pipeline,
+    get_model_params,
+    load_models_config,
 )
 from src.models.promote_model import model_name, promote_if_better
 from src.models.split import (
@@ -47,6 +48,11 @@ SPLIT_DATE = os.environ.get("SPLIT_DATE", DEFAULT_SPLIT_DATE)
 COMPARE_RANDOM_SPLIT = os.environ.get("COMPARE_RANDOM_SPLIT", "false").lower() == "true"
 RANDOM_STATE = 42
 
+MODELS_CONFIG = load_models_config()
+# MODEL_NAME is already the Registry name (promote_model/model_loader), so the
+# model type uses its own variable.
+MODEL_TYPE = os.environ.get("MODEL_TYPE") or MODELS_CONFIG["default_model"]
+
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
 MLFLOW_EXPERIMENT = (
     os.environ.get("MLFLOW_EXPERIMENT_NAME") or "flight_delay_class_rf_baseline"
@@ -54,13 +60,6 @@ MLFLOW_EXPERIMENT = (
 MLFLOW_REGISTERED_MODEL = model_name()
 
 SRC_DIR = Path(__file__).resolve().parents[1]
-
-SKOPS_TRUSTED_TYPES = [
-    "numpy.dtype",
-    "sklearn.tree._tree.Tree",
-    "src.data.clean_data.converter_para_texto",
-    "src.data.calendar_features.derive_calendar_features",
-]
 
 SELECTION_METRIC = "test_f1_macro"
 
@@ -168,34 +167,22 @@ def main():
     )
 
     # 3. Pipeline Final (fit executado APENAS em X_train)
-    print("3. A inicializar o Random Forest Baseline...")
-    rf_model = RandomForestClassifier(
-        n_estimators=50,
-        max_depth=10,
-        random_state=RANDOM_STATE,
-        n_jobs=-1,
-        class_weight="balanced",
-    )
+    print(f"3. A inicializar o modelo '{MODEL_TYPE}' (configs/models.yaml)...")
+    model_params = get_model_params(MODELS_CONFIG, MODEL_TYPE)
+    pipeline = build_pipeline(MODEL_TYPE, model_params)
+    classifier = pipeline.named_steps["classifier"]
 
-    pipeline = Pipeline(
-        steps=[
-            ("calendar", FunctionTransformer(derive_calendar_features)),
-            ("preprocessor", preprocessor),
-            ("classifier", rf_model),
-        ]
+    split_label = (
+        "random_split_comparison" if COMPARE_RANDOM_SPLIT else "temporal_split"
     )
-
-    run_name = (
-        "rf_random_split_comparison"
-        if COMPARE_RANDOM_SPLIT
-        else "random_forest_temporal_split"
-    )
+    run_name = f"{MODEL_TYPE}_{split_label}"
 
     with mlflow.start_run(run_name=run_name) as run:
         mlflow.log_params(
             {
-                **rf_model.get_params(),
-                "model_type": type(rf_model).__name__,
+                **classifier.get_params(),
+                "model_name": MODEL_TYPE,
+                "model_type": type(classifier).__name__,
                 "data_path": str(data_path.relative_to(project_root)),
                 "train_fraction": TRAIN_FRACTION,
                 "n_train_before_sampling": total_treino,
