@@ -13,7 +13,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer
 
 from src.data.calendar_features import derive_calendar_features
-from src.data.clean_data import preprocessor
+from src.data.clean_data import make_preprocessor, preprocessor
 from src.data.load_data import load_config
 
 DEFAULT_MODELS_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "models.yaml"
@@ -75,12 +75,21 @@ def build_classifier(name: str, params: dict):
     return MODEL_REGISTRY[name](**params)
 
 
-def build_pipeline(name: str, params: dict) -> Pipeline:
-    """Same steps for every model; the preprocessor is cloned so pipelines never share fitted state."""
+def build_pipeline(
+    name: str, params: dict, extra_numeric=(), extra_low_card=()
+) -> Pipeline:
+    """Same steps for every model; the preprocessor is cloned so pipelines never share fitted state.
+
+    `extra_*` add experimental feature columns; the default (none) is the API contract.
+    """
+    if extra_numeric or extra_low_card:
+        preproc = make_preprocessor(numeric=extra_numeric, low_card=extra_low_card)
+    else:
+        preproc = clone(preprocessor)
     return Pipeline(
         steps=[
             ("calendar", FunctionTransformer(derive_calendar_features)),
-            ("preprocessor", clone(preprocessor)),
+            ("preprocessor", preproc),
             ("classifier", build_classifier(name, params)),
         ]
     )

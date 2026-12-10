@@ -88,10 +88,20 @@ target_enc_transformer = Pipeline(
     ]
 )
 
-preprocessor = ColumnTransformer(
-    transformers=[
-        ("num", numeric_transformer, numeric_features),
-        ("cat_onehot", onehot_transformer, low_card_categorical),
-        ("cat_target", target_enc_transformer, high_card_categorical),
-    ]
-)
+
+def make_preprocessor(numeric=(), low_card=(), high_card=()) -> ColumnTransformer:
+    """Same transformers for any feature set; defaults to the production features."""
+    return ColumnTransformer(
+        transformers=[
+            ("num", numeric_transformer, [*numeric_features, *numeric]),
+            ("cat_onehot", onehot_transformer, [*low_card_categorical, *low_card]),
+            (
+                "cat_target",
+                target_enc_transformer,
+                [*high_card_categorical, *high_card],
+            ),
+        ]
+    )
+
+
+preprocessor = make_preprocessor()

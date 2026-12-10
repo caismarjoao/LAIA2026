@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.models import compare_splits, tune_models
+from src.models import compare_features, compare_splits, tune_models
 
 
 @pytest.fixture
@@ -23,6 +23,10 @@ def project_dir(tmp_path, monkeypatch):
             "DEST_AIRPORT_ID": rng.choice([10135, 10397, 11292], n),
             "OP_CARRIER_FL_NUM": rng.integers(1, 200, n),
             "DELAY_CLASS": rng.choice([0, 1, 2], n, p=[0.7, 0.2, 0.1]),
+            "PREV_ARR_DELAY": rng.normal(0, 30, n),
+            "PREV_SCHED_TURNAROUND": rng.uniform(30, 300, n),
+            "PREV_GROUND_SLACK": rng.uniform(-30, 300, n),
+            "PREV_LEG_STATUS": rng.choice([0, 1, 2], n),
         }
     )
     (tmp_path / "data" / "processed").mkdir(parents=True)
@@ -32,9 +36,11 @@ def project_dir(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(tune_models, "MLFLOW_TRACKING_URI", uri)
     monkeypatch.setattr(compare_splits, "MLFLOW_TRACKING_URI", uri)
+    monkeypatch.setattr(compare_features, "MLFLOW_TRACKING_URI", uri)
     monkeypatch.setattr(tune_models, "TUNE_FRACTION", 1.0)
     monkeypatch.setattr(tune_models, "FINAL_TRAIN_FRACTION", 1.0)
     monkeypatch.setattr(compare_splits, "TRAIN_FRACTION", 1.0)
+    monkeypatch.setattr(compare_features, "TRAIN_FRACTION", 1.0)
     return uri
 
 
@@ -65,3 +71,17 @@ def test_split_comparison_logs_three_scenarios(project_dir, monkeypatch):
         "B_temporal_split_estimate",
         "C_actual_future",
     }
+
+
+def test_feature_comparison_trains_baseline_and_extended_model(
+    project_dir, monkeypatch
+):
+    monkeypatch.setenv("MODEL_TYPE", "logistic_regression")
+    compare_features.main()
+
+    mlflow.set_tracking_uri(project_dir)
+    runs = mlflow.search_runs(experiment_names=[compare_features.EXPERIMENT])
+    variants = set(runs["params.variant"].dropna())
+    assert variants == {"baseline", "baseline+previous_leg"}
+    extended = runs[runs["params.variant"] == "baseline+previous_leg"]
+    assert "PREV_GROUND_SLACK" in extended["params.features"].item()

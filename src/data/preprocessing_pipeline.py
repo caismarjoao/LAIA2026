@@ -11,6 +11,7 @@ from src.data.merge_raw_csv import merge_csv_bts_flight
 from src.data.validate_data import validate_data
 from src.data.clean_data import clean_data
 from src.data.feature_engineering import feature_engineering
+from src.data.previous_leg_features import add_previous_leg_features
 
 PathLike = Union[str, Path]
 
@@ -48,6 +49,15 @@ def preprocess_data(
 
     # CLEAN DATA
     data = clean_data(data, config)
+
+    # PREVIOUS-LEG FEATURES (Issue #55): uses outcomes of earlier legs only,
+    # after cancelled/diverted legs are removed.
+    if config.get("previous_leg"):
+        data = add_previous_leg_features(data, **config["previous_leg"])
+    remove_after = (
+        config.get("schema", {}).get("columns", {}).get("remove_after_features", [])
+    )
+    data = data.drop(columns=remove_after, errors="ignore")
 
     # FEATURE ENGINEERING
     data = feature_engineering(data, config)
