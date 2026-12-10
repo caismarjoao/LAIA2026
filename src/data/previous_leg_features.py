@@ -20,6 +20,8 @@ PREV_LEG_STATUS
 import numpy as np
 import pandas as pd
 
+from src.data.flight_times import arrival_delay, scheduled_times
+
 PREVIOUS_LEG_NUMERIC = ["PREV_ARR_DELAY", "PREV_SCHED_TURNAROUND", "PREV_GROUND_SLACK"]
 PREVIOUS_LEG_STATUS = "PREV_LEG_STATUS"
 PREVIOUS_LEG_FEATURES = PREVIOUS_LEG_NUMERIC + [PREVIOUS_LEG_STATUS]
@@ -37,11 +39,6 @@ REQUIRED_COLUMNS = [
 MINUTE = pd.Timedelta(minutes=1)
 
 
-def _hhmm_to_minutes(values: pd.Series) -> pd.Series:
-    hhmm = pd.to_numeric(values, errors="coerce")
-    return (hhmm // 100) * 60 + hhmm % 100
-
-
 def add_previous_leg_features(
     df: pd.DataFrame, *, lead_minutes: int, max_gap_hours: int = 24
 ) -> pd.DataFrame:
@@ -56,20 +53,8 @@ def add_previous_leg_features(
     if missing:
         raise ValueError(f"Missing columns for previous-leg features: {missing}")
 
-    day = pd.to_datetime(df["FL_DATE"], format="mixed").dt.normalize().to_numpy()
-    dep = day + pd.to_timedelta(_hhmm_to_minutes(df["CRS_DEP_TIME"]), "m").to_numpy()
-    arr_clock = (
-        day + pd.to_timedelta(_hhmm_to_minutes(df["CRS_ARR_TIME"]), "m").to_numpy()
-    )
-    expected_arr = (
-        dep + pd.to_timedelta(pd.to_numeric(df["CRS_ELAPSED_TIME"]), "m").to_numpy()
-    )
-    # Time-zone differences are < 12 h, so rounding to whole days fixes the date.
-    day_offset = np.round((expected_arr - arr_clock) / pd.Timedelta(days=1))
-    sched_arr = arr_clock + pd.to_timedelta(day_offset, "D").to_numpy()
-    arr_delay = pd.to_numeric(
-        df.get("ARR_DELAY", pd.Series(np.nan, index=df.index)), errors="coerce"
-    ).to_numpy()
+    dep, sched_arr = scheduled_times(df)
+    arr_delay = arrival_delay(df)
 
     work = pd.DataFrame(
         {

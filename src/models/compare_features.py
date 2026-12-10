@@ -1,10 +1,11 @@
-"""Baseline vs baseline + a new feature group, same model and temporal split (#55, #54).
+"""Baseline vs baseline + new feature group(s), same model and temporal split (#55, #54).
 
 Experimental only: models are not registered, because the API does not send
 these columns yet (they need the previous-flight lookup, #61).
 
 Usage: python -m src.models.compare_features
-  FEATURE_GROUP=previous_leg  MODEL_TYPE=<default_model>  TRAIN_FRACTION=0.2  SPLIT_DATE=2023-07-01
+  FEATURE_GROUP=previous_leg | origin_delays | previous_leg,origin_delays
+  MODEL_TYPE=<default_model>  TRAIN_FRACTION=0.2  SPLIT_DATE=2023-07-01
 """
 
 import os
@@ -15,6 +16,7 @@ import mlflow
 import pandas as pd
 
 from src.data.clean_data import input_features
+from src.data.origin_delay_features import ORIGIN_DELAY_FEATURES
 from src.data.previous_leg_features import PREVIOUS_LEG_NUMERIC, PREVIOUS_LEG_STATUS
 from src.models.model_factory import (
     build_pipeline,
@@ -34,6 +36,7 @@ FEATURE_GROUPS = {
         "numeric": PREVIOUS_LEG_NUMERIC,
         "low_card": [PREVIOUS_LEG_STATUS],
     },
+    "origin_delays": {"numeric": ORIGIN_DELAY_FEATURES, "low_card": []},
 }
 
 SPLIT_DATE = os.environ.get("SPLIT_DATE", DEFAULT_SPLIT_DATE)
@@ -49,12 +52,18 @@ REPORTED = [
 
 
 def main():
-    group_name = os.environ.get("FEATURE_GROUP", "previous_leg")
-    if group_name not in FEATURE_GROUPS:
+    # One group or several, comma-separated (e.g. "previous_leg,origin_delays").
+    group_name = os.environ.get("FEATURE_GROUP", "previous_leg").replace(" ", "")
+    names = group_name.split(",")
+    unknown = sorted(set(names) - set(FEATURE_GROUPS))
+    if unknown:
         raise ValueError(
-            f"Unknown FEATURE_GROUP '{group_name}'. Known: {sorted(FEATURE_GROUPS)}"
+            f"Unknown FEATURE_GROUP {unknown}. Known: {sorted(FEATURE_GROUPS)}"
         )
-    group = FEATURE_GROUPS[group_name]
+    group = {
+        kind: [col for name in names for col in FEATURE_GROUPS[name][kind]]
+        for kind in ("numeric", "low_card")
+    }
     extra = [*group["numeric"], *group["low_card"]]
 
     config = load_models_config()

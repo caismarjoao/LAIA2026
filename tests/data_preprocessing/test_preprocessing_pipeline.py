@@ -90,8 +90,8 @@ def test_print_parquet_summary_raises_error_for_missing_file():
         print_parquet_summary(Path("caminho/inventado/nao_existe.parquet"))
 
 
-def test_previous_leg_features_added_and_arr_delay_never_saved(tmp_path):
-    """Issue #55: ARR_DELAY feeds the previous-leg features but never reaches the Parquet."""
+def test_other_flight_features_added_and_arr_delay_never_saved(tmp_path):
+    """#55/#54: ARR_DELAY feeds the features from other flights but never reaches the Parquet."""
     raw = pd.DataFrame(
         {
             "FL_DATE": ["2023-03-10"] * 3,
@@ -113,7 +113,9 @@ def test_previous_leg_features_added_and_arr_delay_never_saved(tmp_path):
             "columns": {"remove": [], "remove_after_features": ["ARR_DELAY"]},
         },
         "filters": {"include": {"CANCELLED": [0], "DIVERTED": [0]}},
-        "previous_leg": {"lead_minutes": 0, "max_gap_hours": 24},
+        "prediction": {"lead_minutes": 0},
+        "previous_leg": {"max_gap_hours": 24},
+        "origin_delays": {"window_hours": 2},
         "target": {
             "input_column": "ARR_DELAY_NEW",
             "output_column": "DELAY_CLASS",
@@ -130,4 +132,7 @@ def test_previous_leg_features_added_and_arr_delay_never_saved(tmp_path):
     assert "ARR_DELAY" not in saved.columns
     assert saved.loc[1, "PREV_ARR_DELAY"] == 20
     assert saved.loc[1, "PREV_LEG_STATUS"] == 1
+    # Flight 1 departs airport 2 at 11:00; N1 lands there at 09:50, N2 only at 11:40.
+    assert saved.loc[1, "ORIGIN_ARR_COUNT"] == 1
+    assert saved.loc[1, "ORIGIN_ARR_DELAY_MEAN"] == 20
     assert len(saved) == len(processed) == 3

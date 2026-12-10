@@ -31,18 +31,25 @@ schema:
     remove:
       - FLIGHTS
       - ARR_TIME
-    # Needed by the previous-leg features (earlier legs only), then always
-    # dropped before saving: never a model input.
+    # Needed by the features that look at other flights (only outcomes known
+    # before the prediction time), then always dropped before saving.
     remove_after_features:
       - ARR_DELAY
 
-# Issue #55: previous leg of the same aircraft at the origin airport.
-# lead_minutes = how long before CRS_DEP_TIME the prediction is made. 60 is a
-# conservative default until #89 confirms when the leaderboard asks for
+# When the prediction is made: CRS_DEP_TIME - lead_minutes. Shared by every
+# feature that uses other flights' outcomes (and by the lookup service, #61).
+# 60 is a conservative default until #89 confirms when the leaderboard asks for
 # predictions; 0 (= at scheduled departure) is an optimistic upper bound.
-previous_leg:
+prediction:
   lead_minutes: 60
+
+# Issue #55: previous leg of the same aircraft at the origin airport.
+previous_leg:
   max_gap_hours: 24
+
+# Issue #54: arrivals that landed at the origin airport in the last window_hours.
+origin_delays:
+  window_hours: 2
 
 filters:
   include:

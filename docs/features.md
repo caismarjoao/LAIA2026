@@ -1,5 +1,7 @@
 # Features
 
+Features calculadas a partir de **outros voos** (no pré-processamento, depois de remover cancelados/desviados). Todas usam o mesmo **momento da previsão**: `cutoff = CRS_DEP_TIME − lead_minutes`, definido uma única vez em `prediction.lead_minutes` ([`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml)) – **60 min por defeito** (conservador) até o #89 confirmar quando o leaderboard pede previsões. `ARR_DELAY` só é usado para voos que **já aterraram antes do cutoff** e é sempre removido antes de gravar o Parquet (`remove_after_features`).
+
 ## Avião: voo anterior do mesmo `TAIL_NUM` (Issue #55)
 
 Código: [`src/data/previous_leg_features.py`](../src/data/previous_leg_features.py) · calculado no pré-processamento (`previous_leg` em [`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml)).
@@ -14,7 +16,7 @@ Código: [`src/data/previous_leg_features.py`](../src/data/previous_leg_features
 | `PREV_LEG_STATUS` | 0 sem voo anterior utilizável · 1 já aterrou · 2 ainda não aterrou (ou desconhecido) |
 
 ### Regras anti-leakage
-- **Momento da previsão** (`cutoff`) = `CRS_DEP_TIME − lead_minutes`. **Por defeito 60 min** (conservador) até o #89 confirmar quando o leaderboard pede as previsões; a função não tem valor por defeito para que treino e inferência (#61) usem obrigatoriamente o mesmo.
+- **Momento da previsão** (`cutoff`) = `CRS_DEP_TIME − lead_minutes` (ver topo). A função não tem valor por defeito para que treino e inferência (#61) usem obrigatoriamente o mesmo.
 - O resultado do voo anterior só é usado se a **chegada real for anterior ao `cutoff`** (status 1).
 - Se ainda não aterrou (status 2), só se sabe que o atraso é **pelo menos** `cutoff − chegada programada` → é esse limite inferior que se usa, nunca o valor real.
 - O resultado do **próprio voo nunca é usado**; `ARR_DELAY` é removido antes de gravar o Parquet (`remove_after_features`).
@@ -38,3 +40,40 @@ O ganho depende muito do momento da previsão: o valor de `lead_minutes` tem de 
 
 ### Inferência
 O modelo de produção **ainda não usa estas colunas**: a API não as recebe e precisa do serviço de lookup (#61) para as calcular a partir do download BTS, com a mesma função `add_previous_leg_features` e o mesmo `lead_minutes`.
+
+
+## Aeroporto de origem: chegadas recentes (Issue #54)
+
+Código: [`src/data/origin_delay_features.py`](../src/data/origin_delay_features.py) · `origin_delays` na config.
+
+Para cada voo, as **chegadas ao seu `ORIGIN` que já aterraram** na janela `[cutoff − window_hours, cutoff)` (**2 h**):
+
+| Coluna | Definição |
+|---|---|
+| `ORIGIN_ARR_COUNT` | nº de chegadas na janela (**0 = sem dados** → as outras colunas ficam em falta) |
+| `ORIGIN_ARR_DELAY_MEAN` | média de `ARR_DELAY` (min) |
+| `ORIGIN_ARR_DELAY_MAX` | máximo de `ARR_DELAY` (min) |
+| `ORIGIN_ARR_DELAYED_SHARE` | % com `ARR_DELAY ≥ 15` min |
+
+### Decisões
+- **Chegadas, não partidas:** o download BTS não tem `DEP_DELAY`/`DEP_TIME`, por isso não se sabe quando as outras partidas saíram realmente. Se o #57 passar a incluir essas colunas, pode acrescentar-se a versão com partidas.
+- **Anti-leakage:** só chegadas com hora **real** de aterragem antes do cutoff (uma chegada atrasada que ainda não aterrou é ignorada); o próprio voo parte de `ORIGIN`, por isso nunca é uma dessas chegadas.
+- **Fusos horários:** a aterragem em `ORIGIN` e a partida de `ORIGIN` são horas locais do mesmo aeroporto → comparam-se diretamente (não é preciso converter para UTC).
+- **Sem chegadas na janela** (12% dos voos, sobretudo de madrugada): `ORIGIN_ARR_COUNT = 0` funciona como indicador; o imputer trata os valores em falta.
+- Vetorizado por aeroporto (pesquisa binária + somas acumuladas; máximo por *sparse table*): +7 s no pré-processamento de 13,3M voos.
+
+### Evidência (2022–2023, `lead_minutes: 60`)
+- Taxa de atraso do voo por % de chegadas atrasadas na origem: ≤10% → 15,0% · 10–20% → 21,7% · 20–30% → 29,1% · 30–50% → 36,4% · >50% → **44,2%** (média 20,8%).
+- `python -m src.models.compare_features` (HistGradientBoosting, treino < 2023-07, teste H2 2023):
+
+| Features | macro-F1 | Ganho |
+|---|---|---|
+| base | 0.385 | – |
+| + origem (#54) | 0.410 | +0.026 |
+| + avião (#55) | 0.459 | +0.073 |
+| **+ avião + origem** | **0.474** | **+0.089** |
+
+A origem acrescenta +0.016 por cima do avião: as duas features são complementares.
+
+### Inferência
+Tal como o #55, precisa do lookup (#61) para ter as chegadas recentes do download BTS, com a mesma função e o mesmo `lead_minutes`.
