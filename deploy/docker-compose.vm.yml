@@ -24,6 +24,16 @@ services:
       MODEL_NAME: flight-delay-classifier
       MODEL_ALIAS: champion
 
+      # Requests and predictions, joined later with the delayed ground truth.
+      # Keep the retention longer than the time until each round's labels are out.
+      PREDICTION_LOG_PATH: /app/logs/predictions.db
+      PREDICTION_LOG_RETENTION_DAYS: "180"
+
+    # Named volume: survives --force-recreate on every deploy.
+    # Only "docker compose down -v" or "docker volume rm" delete it.
+    volumes:
+      - prediction_logs:/app/logs
+
     healthcheck:
       test:
         - CMD
@@ -40,3 +50,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  prediction_logs:

@@ -96,6 +96,30 @@ The API loads the model with alias `champion` from the MLflow Model Registry
 - the model uses post-departure / target fields;
 - the model has a class without a category name.
 
+## Request id
+
+Every response carries an `X-Request-ID` header. If the client sends an
+`X-Request-ID` (1–64 characters from `A-Z a-z 0-9 . _ -`), it is reused;
+otherwise a new random id is generated. The response body is not changed.
+
+## Prediction log
+
+Each classified flight is stored in a SQLite database
+([`prediction_log.py`](prediction_log.py)) to be joined later with the delayed
+ground truth: `request_id`, `instance_index`, `received_at` (UTC), model name,
+alias and version, the prediction, the flight key (`fl_date`,
+`op_unique_carrier`, `op_carrier_fl_num`, `origin_airport_id`,
+`dest_airport_id`, `crs_dep_time`) and the exact features sent to the model.
+
+- Enabled by `PREDICTION_LOG_PATH` (set in the Docker image to
+  `/app/logs/predictions.db`, on a persistent volume). Unset = disabled.
+- Non-blocking: the endpoint only queues the request; a background thread
+  writes in batches. If the queue is full or a write fails, the records are
+  dropped and logged, and `/classify` still answers normally.
+- Requests rejected with 422 or 500 are not logged (there is no prediction).
+- Retention: rows older than `PREDICTION_LOG_RETENTION_DAYS` (default 180,
+  `0` = keep everything) are deleted at startup and once a day.
+
 ## Other endpoints
 
 - `GET /health` → `{"status": "ok", "model": {"name", "alias", "version"}}`

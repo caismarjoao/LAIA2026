@@ -4,7 +4,11 @@ WORKDIR /app
 COPY requirements-model.txt requirements-inference.txt ./
 RUN pip install --no-cache-dir -r requirements-inference.txt
 COPY src/ ./src/
-RUN useradd --create-home --uid 10001 appuser
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/logs \
+    && chown appuser:appuser /app/logs
+# Prediction log (SQLite). Mount a volume on /app/logs to keep it across deploys.
+ENV PREDICTION_LOG_PATH=/app/logs/predictions.db
 USER appuser
 EXPOSE 8000
 CMD ["uvicorn", "src.inference.api:app", "--host", "0.0.0.0", "--port", "8000"]

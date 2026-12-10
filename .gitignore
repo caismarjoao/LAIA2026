@@ -12,3 +12,6 @@ venv/
 create_issues.py
 delete_issues.py
 edit_issues.py
+
+# Prediction log da API quando corre localmente
+logs/
