@@ -119,18 +119,50 @@ def test_parent_logs_comparison_table(trained):
     assert sorted(table["model"]) == sorted(MODELS)
     assert table["test_f1_macro"].is_monotonic_decreasing
     assert set(table["run_id"]) == set(trained["children"]["run_id"])
+    assert table["selected"].sum() == 1
 
 
 def test_best_model_is_registered_and_champion(trained):
     children = trained["children"]
-    best = children.loc[children["metrics.test_f1_macro"].idxmax()]
-    assert trained["parent"]["tags.best_model"].iloc[0] == best["params.model_name"]
+    rows = [
+        {
+            "run_id": r["run_id"],
+            "test_f1_macro": r["metrics.test_f1_macro"],
+            "model_size_mb": r["metrics.model_size_mb"],
+        }
+        for _, r in children.iterrows()
+    ]
+    expected_id = train_model.select_best(rows)["run_id"]
+    best = children.set_index("run_id").loc[expected_id]
+    parent = trained["parent"].iloc[0]
+    assert parent["tags.best_run_id"] == expected_id
+    assert parent["tags.best_model"] == best["params.model_name"]
+    assert parent["params.selection_tolerance"] == str(train_model.SELECTION_TOLERANCE)
 
     champion = MlflowClient().get_model_version_by_alias(
         train_model.MLFLOW_REGISTERED_MODEL, "champion"
     )
-    assert champion.run_id == best["run_id"]
+    assert champion.run_id == expected_id
 
     summary = json.loads((trained["dir"] / "outputs" / "metrics.json").read_text())
     assert summary["best_model"] == best["params.model_name"]
     assert set(summary["models"]) == set(MODELS)
+
+
+def _row(run_id, f1, size):
+    return {"run_id": run_id, "test_f1_macro": f1, "model_size_mb": size}
+
+
+def test_select_best_clear_winner_wins_even_if_bigger():
+    rows = [_row("rf", 0.400, 178), _row("hgb", 0.385, 16)]
+    assert train_model.select_best(rows, tolerance=0.005)["run_id"] == "rf"
+
+
+def test_select_best_technical_tie_prefers_lighter_model():
+    rows = [_row("rf", 0.390, 178), _row("hgb", 0.385, 16), _row("lr", 0.363, 0.1)]
+    assert train_model.select_best(rows, tolerance=0.005)["run_id"] == "hgb"
+
+
+def test_select_best_zero_tolerance_is_pure_metric():
+    rows = [_row("rf", 0.390, 178), _row("hgb", 0.385, 16)]
+    assert train_model.select_best(rows, tolerance=0.0)["run_id"] == "rf"

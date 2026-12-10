@@ -6,11 +6,13 @@ run MLflow próprio (nested), dentro de um run pai que guarda os parâmetros
 comuns e a tabela de comparação (comparison/models.csv).
 
 Os modelos treinados ficam guardados apenas no MLflow (artifacts de cada run).
-O melhor modelo (SELECTION_METRIC) é registado no Model Registry e promovido a
-champion se superar o atual; a API carrega o champion.
+O melhor modelo (SELECTION_METRIC; em empate técnico, até SELECTION_TOLERANCE,
+ganha o mais leve) é registado no Model Registry e promovido a champion se
+superar o atual; a API carrega o champion.
 
 Uso: python -m src.models.train_model
   TRAIN_FRACTION=0.2  SPLIT_DATE=2023-07-01  COMPARE_RANDOM_SPLIT=false
+  SELECTION_TOLERANCE=0.005
 """
 
 import json
@@ -71,6 +73,11 @@ MLFLOW_REGISTERED_MODEL = model_name()
 SRC_DIR = Path(__file__).resolve().parents[1]
 
 SELECTION_METRIC = "test_f1_macro"
+# Diferenças de macro-F1 até este valor contam como empate técnico e ganha o
+# modelo mais leve. No #64, RF 0.390 (178 MB) vs HGB 0.385 (16 MB) está dentro
+# do ruído entre treinos repetidos; um ganho tão pequeno não justifica 11x o tamanho.
+SELECTION_TOLERANCE = float(os.environ.get("SELECTION_TOLERANCE", "0.005"))
+SELECTION_TIE_BREAKER = "model_size_mb"
 
 # Colunas mostradas primeiro na tabela de comparação; as restantes métricas vêm a seguir.
 COMPARISON_COLUMNS = [
@@ -209,6 +216,18 @@ def train_and_log_model(name, params, X_train, y_train, X_test, y_test, shared_p
     }
 
 
+def select_best(rows: list[dict], tolerance: float | None = None) -> dict:
+    """Modelo com melhor SELECTION_METRIC; entre os que ficam a `tolerance` ou menos
+    do melhor (empate técnico), escolhe o mais leve (SELECTION_TIE_BREAKER)."""
+    tolerance = SELECTION_TOLERANCE if tolerance is None else tolerance
+    top = max(row[SELECTION_METRIC] for row in rows)
+    # A margem de 1e-9 evita que 0.390 - 0.385 (= 0.005000000000000004) fique fora.
+    tied = [row for row in rows if top - row[SELECTION_METRIC] <= tolerance + 1e-9]
+    return min(
+        tied, key=lambda row: (row[SELECTION_TIE_BREAKER], -row[SELECTION_METRIC])
+    )
+
+
 def comparison_table(rows: list[dict]) -> pd.DataFrame:
     table = pd.DataFrame(rows).sort_values(SELECTION_METRIC, ascending=False)
     first = [c for c in COMPARISON_COLUMNS if c in table.columns]
@@ -289,6 +308,8 @@ def main():
                 **shared_params,
                 "models": model_names,
                 "selection_metric": SELECTION_METRIC,
+                "selection_tolerance": SELECTION_TOLERANCE,
+                "selection_tie_breaker": SELECTION_TIE_BREAKER,
             }
         )
 
@@ -306,13 +327,22 @@ def main():
             )
             for name in model_names
         ]
-        best_row = max(rows, key=lambda row: row[SELECTION_METRIC])
+        top_row = max(rows, key=lambda row: row[SELECTION_METRIC])
+        best_row = select_best(rows)
+        tie_break = best_row["run_id"] != top_row["run_id"]
 
         print("4. A registar a tabela de comparação no run pai...")
         table = comparison_table(rows)
+        table.insert(1, "selected", table["run_id"] == best_row["run_id"])
         mlflow.log_text(table.to_csv(index=False), "comparison/models.csv")
-        mlflow.set_tag("best_model", best_row["model"])
-        mlflow.set_tag("best_run_id", best_row["run_id"])
+        mlflow.set_tags(
+            {
+                "best_model": best_row["model"],
+                "best_run_id": best_row["run_id"],
+                "top_metric_model": top_row["model"],
+                "selection_tie_break_applied": str(tie_break).lower(),
+            }
+        )
         mlflow.log_metric(f"best_{SELECTION_METRIC}", best_row[SELECTION_METRIC])
 
         print(f"\n--- Comparação ({datas_split['split_strategy']}) ---")
@@ -325,6 +355,13 @@ def main():
         print(
             f"\nMelhor modelo: {best_row['model']} ({SELECTION_METRIC}={best_row[SELECTION_METRIC]:.4f})"
         )
+        if tie_break:
+            print(
+                f"   (empate técnico com {top_row['model']}: "
+                f"{top_row[SELECTION_METRIC]:.4f}, diferença <= {SELECTION_TOLERANCE}; "
+                f"escolhido o mais leve, {best_row['model_size_mb']:.1f} MB "
+                f"vs {top_row['model_size_mb']:.1f} MB)"
+            )
 
         # Não promover nem sobrescrever o modelo oficial se for apenas o run de comparação aleatória
         if COMPARE_RANDOM_SPLIT:
