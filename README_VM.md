@@ -6,7 +6,7 @@ Como entrar na VM, confirmar que o MLflow está a correr, treinar o modelo e ver
 |---|---|
 | **IP da VM** | `10.17.0.220` |
 | **Entrar por SSH** | utilizador `admin`, password `<password>` |
-| **Dashboard do MLflow** | <http://10.17.0.220:5000>, utilizador `Admin`, password `<password>` |
+| **Dashboard do MLflow** | <http://10.17.0.220:5000>, utilizador `admin`, password `<password>` |
 
 > **É preciso ter a VPN ligada para tudo o que está neste guia.** A VM só é acessível através da VPN. Sem ela, o SSH, o treino e o Dashboard ficam à espera até dar timeout.
 
@@ -98,7 +98,7 @@ Abre o `.env` e deixa-o assim, com a password real no lugar de `<password>`:
 
 ```env
 MLFLOW_TRACKING_URI=http://10.17.0.220:5000
-MLFLOW_TRACKING_USERNAME=Admin
+MLFLOW_TRACKING_USERNAME=admin
 MLFLOW_TRACKING_PASSWORD=<password>
 DATA_PATH=.\data\processed\bts.parquet
 ```
@@ -144,10 +144,62 @@ Sucesso! O teu pipeline está pronto para Produção.
 1. Liga a VPN.
 2. Abre <http://10.17.0.220:5000> no browser.
 3. Quando for pedido o login, usa:
-   - **Username:** `Admin` (com "A" maiúsculo)
+   - **Username:** `admin` (tudo em minúsculas)
    - **Password:** `<password>`
 4. Em **Experiments**, abre `flight_delay_class_rf_baseline`. Cada treino aparece como um run chamado `random_forest_baseline`.
 5. Em **Models**, abre `flight-delay-classifier` para ver as versões registadas do modelo.
+
+## 6. Consultar o registo de pedidos e predições
+
+A API de inferência guarda cada voo classificado numa base de dados SQLite, para mais tarde a juntar com o ground truth de cada ronda. Cada linha tem o `request_id`, a hora do pedido em UTC (`received_at`), a versão do modelo, a predição, as colunas da chave do voo (`fl_date`, `op_unique_carrier`, `op_carrier_fl_num`, `origin_airport_id`, …) e as features enviadas ao modelo (`features_json`).
+
+| | |
+|---|---|
+| **Ficheiro no contentor** | `/app/logs/predictions.db` |
+| **Volume Docker** | `flight-delay-inference_prediction_logs` |
+| **Retenção** | 180 dias (`PREDICTION_LOG_RETENTION_DAYS` em `deploy/docker-compose.vm.yml`; `0` guarda tudo) |
+
+O volume sobrevive aos deploys automáticos. **Nunca corras `docker compose down -v` nem `docker volume rm` neste volume**, porque isso apaga o registo todo.
+
+A retenção tem de ser maior do que o tempo até sair o ground truth de cada ronda. Se for menor, apagam-se predições ainda por avaliar.
+
+A imagem não tem o comando `sqlite3`, por isso as consultas fazem-se com Python dentro do contentor. Dentro da VM:
+
+```bash
+docker exec flight-delay-inference python -c "
+import sqlite3
+c = sqlite3.connect('/app/logs/predictions.db')
+print(c.execute('SELECT COUNT(*), MIN(received_at), MAX(received_at) FROM predictions').fetchone())
+for row in c.execute('SELECT model_version, prediction, COUNT(*) FROM predictions GROUP BY 1, 2'):
+    print(row)
+"
+```
+
+Para analisar no teu computador, cria primeiro uma cópia consistente. Não copies só o `predictions.db`: os registos mais recentes podem ainda estar no ficheiro `-wal`.
+
+```bash
+docker exec flight-delay-inference python -c "
+import sqlite3
+sqlite3.connect('/app/logs/predictions.db').backup(sqlite3.connect('/app/logs/export.db'))
+"
+docker cp flight-delay-inference:/app/logs/export.db ~/predictions_export.db
+docker exec flight-delay-inference rm /app/logs/export.db
+```
+
+Depois, no teu computador, com a VPN ligada:
+
+```bash
+scp admin@10.17.0.220:~/predictions_export.db .
+```
+
+E em Python:
+
+```python
+import sqlite3
+import pandas as pd
+
+df = pd.read_sql("SELECT * FROM predictions", sqlite3.connect("predictions_export.db"))
+```
 
 ## Problemas comuns
 

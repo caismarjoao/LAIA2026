@@ -65,6 +65,10 @@ services:
       MLFLOW_TRACKING_URI: http://mlflow:5000
       MODEL_NAME: flight-delay-classifier
       MODEL_ALIAS: champion
+      PREDICTION_LOG_PATH: /app/logs/predictions.db
+      PREDICTION_LOG_RETENTION_DAYS: "180"
+    volumes:
+      - prediction_logs:/app/logs
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -81,3 +85,5 @@ services:
 volumes:
   # Volume Docker dedicado ao MLflow: metadata SQLite e artefactos.
   mlflow_data:
+  # Registo persistente dos pedidos e predicoes da API de inferencia.
+  prediction_logs:

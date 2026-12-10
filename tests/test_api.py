@@ -1,5 +1,9 @@
 """HTTP contract tests (spec mlops_project_flight.v1.1). No Docker or MLflow needed."""
 
+import json
+import re
+import sqlite3
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -46,6 +50,12 @@ def model():
     return FakeModel()
 
 
+@pytest.fixture(autouse=True)
+def no_prediction_log(monkeypatch):
+    """Tests do not write a prediction log unless they ask for one."""
+    monkeypatch.delenv("PREDICTION_LOG_PATH", raising=False)
+
+
 @pytest.fixture
 def client(monkeypatch, model):
     monkeypatch.setattr(
@@ -55,6 +65,22 @@ def client(monkeypatch, model):
     )
     with TestClient(api_module.app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def log_path(monkeypatch, tmp_path):
+    path = tmp_path / "logs" / "predictions.db"
+    monkeypatch.setenv("PREDICTION_LOG_PATH", str(path))
+    return path
+
+
+def logged_rows(path):
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM predictions ORDER BY id")]
+    finally:
+        conn.close()
 
 
 def classify(client, *instances):
@@ -308,6 +334,89 @@ def test_model_contract_detects_unknown_class():
 
     with pytest.raises(RuntimeError, match="category name"):
         assert_model_contract(WrongModel())
+
+
+# ---------- Request id and persistent prediction log ----------
+
+
+def test_request_id_generated_when_missing(client):
+    response = classify(client, INSTANCE)
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["X-Request-ID"])
+    other = classify(client, INSTANCE).headers["X-Request-ID"]
+    assert other != response.headers["X-Request-ID"]
+
+
+def test_client_request_id_is_echoed(client):
+    response = client.post(
+        "/classify", json={"instances": [INSTANCE]}, headers={"X-Request-ID": "abc-1"}
+    )
+    assert response.headers["X-Request-ID"] == "abc-1"
+    # The body still follows the spec exactly.
+    assert response.json() == {"classifications": ["on_time"]}
+
+
+def test_unsafe_client_request_id_is_replaced(client):
+    response = client.post(
+        "/classify",
+        json={"instances": [INSTANCE]},
+        headers={"X-Request-ID": "x" * 65},
+    )
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["X-Request-ID"])
+
+
+def test_predictions_are_logged(monkeypatch, model, log_path):
+    monkeypatch.setattr(
+        api_module,
+        "load_registered_model",
+        lambda: (model, {"name": "test-model", "alias": "champion", "version": "1"}),
+    )
+    distances = [601, 600, 602]  # -> moderate_delay, on_time, severe_delay
+    body = {"instances": [{**INSTANCE, "DISTANCE": d} for d in distances]}
+    with TestClient(api_module.app) as logged_client:
+        response = logged_client.post(
+            "/classify", json=body, headers={"X-Request-ID": "round-1-req-7"}
+        )
+    # Leaving the TestClient runs the shutdown, which flushes the queue.
+    assert response.status_code == 200, response.text
+
+    rows = logged_rows(log_path)
+    assert [r["instance_index"] for r in rows] == [0, 1, 2]
+    assert [r["prediction"] for r in rows] == response.json()["classifications"]
+    assert {r["request_id"] for r in rows} == {"round-1-req-7"}
+    assert {(r["model_name"], r["model_version"]) for r in rows} == {
+        ("test-model", "1")
+    }
+    assert re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00", rows[0]["received_at"]
+    )
+    assert (rows[0]["fl_date"], rows[0]["op_unique_carrier"]) == ("2025-06-15", "AA")
+    assert rows[0]["op_carrier_fl_num"] == 1234
+    features = json.loads(rows[0]["features_json"])
+    assert list(features) == MODEL_FEATURES
+    assert "DEP_DELAY" not in features and "ORIGIN" not in features
+
+
+def test_rejected_and_empty_requests_are_not_logged(monkeypatch, model, log_path):
+    monkeypatch.setattr(
+        api_module,
+        "load_registered_model",
+        lambda: (model, {"name": "test-model", "alias": "champion", "version": "1"}),
+    )
+    with TestClient(api_module.app) as logged_client:
+        assert classify(logged_client, {**INSTANCE, "DISTANCE": -1}).status_code == 422
+        assert classify(logged_client).status_code == 200
+    assert logged_rows(log_path) == []
+
+
+def test_prediction_log_failure_does_not_break_classify(client, monkeypatch):
+    class BrokenLogger:
+        def log(self, **kwargs):
+            raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(client.app.state, "prediction_logger", BrokenLogger())
+    response = classify(client, INSTANCE)
+    assert response.status_code == 200
+    assert response.json() == {"classifications": ["on_time"]}
 
 
 def test_openapi_lists_classify(client):
