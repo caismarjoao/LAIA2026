@@ -24,7 +24,9 @@ def leg(tail, origin, dest, dep, arr, elapsed, delay, date="2023-03-10"):
 
 
 def features(rows, **kwargs):
-    return add_previous_leg_features(pd.DataFrame(rows), **kwargs)
+    return add_previous_leg_features(
+        pd.DataFrame(rows), **{"lead_minutes": 0, **kwargs}
+    )
 
 
 def test_previous_leg_that_already_arrived():
@@ -127,7 +129,7 @@ def test_row_order_and_index_are_preserved_and_bts_dates_accepted():
         leg("N2", 1, 2, 800, 930, 90, 25, date="3/10/2023 12:00:00 AM"),
     ]
     df = pd.DataFrame(rows, index=[30, 10, 20])
-    out = add_previous_leg_features(df)
+    out = add_previous_leg_features(df, lead_minutes=0)
 
     assert list(out.index) == [30, 10, 20]
     assert out.loc[30, "PREV_ARR_DELAY"] == 25
@@ -138,4 +140,7 @@ def test_flights_without_outcome_can_be_scored():
     """Inference rows have no ARR_DELAY column at all."""
     rows = [leg("N1", 1, 2, 800, 930, 90, 0), leg("N1", 2, 3, 1100, 1230, 90, 0)]
     df = pd.DataFrame(rows).drop(columns="ARR_DELAY")
-    assert add_previous_leg_features(df).iloc[1]["PREV_LEG_STATUS"] == NOT_ARRIVED
+    assert (
+        add_previous_leg_features(df, lead_minutes=0).iloc[1]["PREV_LEG_STATUS"]
+        == NOT_ARRIVED
+    )

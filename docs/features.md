@@ -14,7 +14,7 @@ Código: [`src/data/previous_leg_features.py`](../src/data/previous_leg_features
 | `PREV_LEG_STATUS` | 0 sem voo anterior utilizável · 1 já aterrou · 2 ainda não aterrou (ou desconhecido) |
 
 ### Regras anti-leakage
-- **Momento da previsão** (`cutoff`) = `CRS_DEP_TIME − lead_minutes` (por defeito 0).
+- **Momento da previsão** (`cutoff`) = `CRS_DEP_TIME − lead_minutes`. **Por defeito 60 min** (conservador) até o #89 confirmar quando o leaderboard pede as previsões; a função não tem valor por defeito para que treino e inferência (#61) usem obrigatoriamente o mesmo.
 - O resultado do voo anterior só é usado se a **chegada real for anterior ao `cutoff`** (status 1).
 - Se ainda não aterrou (status 2), só se sabe que o atraso é **pelo menos** `cutoff − chegada programada` → é esse limite inferior que se usa, nunca o valor real.
 - O resultado do **próprio voo nunca é usado**; `ARR_DELAY` é removido antes de gravar o Parquet (`remove_after_features`).
@@ -30,11 +30,11 @@ A chegada do voo anterior e a partida atual acontecem **no mesmo aeroporto**, lo
 
 | Previsão feita | macro-F1 base | + voo anterior | Ganho |
 |---|---|---|---|
-| à hora programada (`lead_minutes: 0`) | 0.385 | **0.577** | +0.193 |
-| 1 h antes (`60`) | 0.385 | 0.458 | +0.072 |
+| à hora programada (`lead_minutes: 0`) – limite superior otimista | 0.385 | 0.577 | +0.193 |
+| **1 h antes (`60`) – valor por defeito** | 0.385 | **0.458** | **+0.072** |
 | 3 h antes (`180`) | 0.384 | 0.417 | +0.033 |
 
-O ganho depende muito do momento da previsão: o valor de `lead_minutes` tem de corresponder ao momento em que o leaderboard pede as previsões (#89).
+O ganho depende muito do momento da previsão: o valor de `lead_minutes` tem de corresponder ao momento em que o leaderboard pede as previsões (#89). Com `lead 0` a previsão é feita à hora da partida, quando "o avião ainda não chegou" já é praticamente o atraso a acontecer (98,9% atrasam) – só é legítimo se a previsão for mesmo feita nesse instante, por isso não é o valor de referência.
 
 ### Inferência
 O modelo de produção **ainda não usa estas colunas**: a API não as recebe e precisa do serviço de lookup (#61) para as calcular a partir do download BTS, com a mesma função `add_previous_leg_features` e o mesmo `lead_minutes`.

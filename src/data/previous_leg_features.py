@@ -43,10 +43,12 @@ def _hhmm_to_minutes(values: pd.Series) -> pd.Series:
 
 
 def add_previous_leg_features(
-    df: pd.DataFrame, lead_minutes: int = 0, max_gap_hours: int = 24
+    df: pd.DataFrame, *, lead_minutes: int, max_gap_hours: int = 24
 ) -> pd.DataFrame:
     """Return a copy of `df` with PREVIOUS_LEG_FEATURES, in the same row order.
 
+    `lead_minutes` has no default on purpose: training (config `previous_leg`)
+    and inference (#61) must use the same value.
     `ARR_DELAY` (signed, minutes) is read from earlier legs only; rows without it
     (e.g. flights being predicted) are still valid targets.
     """
