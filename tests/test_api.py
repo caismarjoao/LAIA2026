@@ -97,11 +97,13 @@ def test_empty_instances_returns_empty_list(client):
     assert response.status_code == 200
     assert response.json() == {"classifications": []}
 
+
 @pytest.mark.parametrize(
     "fl_date", ["2025-06-15", "6/15/2025 12:00:00 AM", "6/15/2025", " 2025-06-15 "]
 )
 def test_bts_date_formats_accepted(client, fl_date):
     assert classify(client, {**INSTANCE, "FL_DATE": fl_date}).status_code == 200
+
 
 def test_calendar_features_derived_from_fl_date(client, model):
     assert classify(client, INSTANCE).status_code == 200
@@ -111,7 +113,11 @@ def test_calendar_features_derived_from_fl_date(client, model):
 
     derived = derive_calendar_features(model.last_X).iloc[0]
     # 2025-06-15 is a Sunday -> DAY_OF_WEEK 7 (BTS convention, Monday=1)
-    assert (derived["MONTH"], derived["DAY_OF_MONTH"], derived["DAY_OF_WEEK"]) == (6.0, 15.0, 7.0)
+    assert (derived["MONTH"], derived["DAY_OF_MONTH"], derived["DAY_OF_WEEK"]) == (
+        6.0,
+        15.0,
+        7.0,
+    )
 
 
 def test_fl_date_overrides_inconsistent_calendar_columns(client, model):

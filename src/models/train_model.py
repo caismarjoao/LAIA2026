@@ -143,9 +143,7 @@ def main():
         )
     else:
         print(f"2. A executar Split Temporal por data (corte em {SPLIT_DATE})...")
-        train_df, test_df, datas_split = temporal_date_split(
-            df, split_date=SPLIT_DATE
-        )
+        train_df, test_df, datas_split = temporal_date_split(df, split_date=SPLIT_DATE)
 
     print(
         f"   -> Treino: {datas_split['train_start_date']} a {datas_split['train_end_date']}"

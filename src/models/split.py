@@ -28,7 +28,9 @@ def temporal_date_split(
             f"O conjunto de validação ficou vazio com split_date={split_date}."
         )
 
-    sort_cols = [date_col, "CRS_DEP_TIME"] if "CRS_DEP_TIME" in df.columns else [date_col]
+    sort_cols = (
+        [date_col, "CRS_DEP_TIME"] if "CRS_DEP_TIME" in df.columns else [date_col]
+    )
     train_df = df.loc[train_mask].sort_values(by=sort_cols).reset_index(drop=True)
     val_df = df.loc[val_mask].sort_values(by=sort_cols).reset_index(drop=True)
 
