@@ -146,7 +146,7 @@ Sucesso! O teu pipeline está pronto para Produção.
 3. Quando for pedido o login, usa:
    - **Username:** `admin` (tudo em minúsculas)
    - **Password:** `<password>`
-4. Em **Experiments**, abre `flight_delay_class_rf_baseline`. Cada treino aparece como um run chamado `random_forest_baseline`.
+4. Em **Experiments**, abre `flight_delay_training`. Cada treino aparece como um run `multi_model_temporal_split`; expande-o para ver um run por modelo e abre `comparison/models.csv` para a tabela de comparação.
 5. Em **Models**, abre `flight-delay-classifier` para ver as versões registadas do modelo.
 
 ## 6. Consultar o registo de pedidos e predições

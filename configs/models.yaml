@@ -1,14 +1,21 @@
 # Modelos disponíveis para treino (Issue #58).
 # Todos partilham o mesmo pipeline (calendar -> preprocessor -> classifier).
-# O modelo treinado é escolhido com a variável de ambiente MODEL_TYPE;
-# se não existir, usa-se `default_model`.
+#
+# Treino de produção (python -m src.models.train_model, Issue #59): treina SEMPRE
+# todos os modelos de `models`, cada um num run MLflow nested, e escolhe o melhor
+# por macro-F1 no teste; em empate técnico (diferença <= SELECTION_TOLERANCE,
+# 0.005) ganha o mais leve. Esse é registado e, se superar o champion, promovido.
+# `default_model` / MODEL_TYPE NÃO decidem o modelo de produção: só escolhem o
+# modelo dos scripts de experiências (compare_splits, compare_features).
+#
 # Os nomes têm de existir em MODEL_REGISTRY (src/models/model_factory.py).
 #
 # Parâmetros escolhidos pelo tuning do #64 (python -m src.models.tune_models),
 # por macro-F1 na validação temporal 2023-04..06. Teste (2023-07..12):
 #   hist_gradient_boosting 0.385 (16 MB) | random_forest 0.390 (178 MB) | logistic_regression 0.363
 # Sem class_weight todos caem para ~0.29 (= prever sempre on_time).
-# Default = HGB: macro-F1 equivalente ao RF (diferença dentro do ruído) e ~11x mais leve.
+# Default (experiências) = HGB: macro-F1 equivalente ao RF (diferença dentro do ruído)
+# e ~11x mais leve; pela mesma razão, o desempate do treino de produção também o escolhe.
 
 default_model: hist_gradient_boosting
 

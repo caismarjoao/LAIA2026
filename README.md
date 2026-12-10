@@ -71,7 +71,7 @@ flight-delay-prediction/
 │
 ├── configs/
 │   ├── config.yaml                    # Configurações do projeto, hiperparâmetros e caminhos
-│   └── models.yaml                    # Modelos disponíveis e hiperparâmetros (escolhidos com MODEL_TYPE)
+│   └── models.yaml                    # Modelos disponíveis e hiperparâmetros (todos treinados em cada execução)
 │
 ├── docker-compose.yml                 # Configuração de múltiplos serviços Docker
 ├── requirements.txt                   # Dependências Python necessárias para executar o projeto
