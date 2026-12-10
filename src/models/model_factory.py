@@ -47,6 +47,9 @@ def load_models_config(path=DEFAULT_MODELS_CONFIG) -> dict:
         )
     if config.get("default_model") not in models:
         raise ValueError(f"default_model must be one of {sorted(models)}")
+    untuned = sorted(set(config.get("tuning") or {}) - set(models))
+    if untuned:
+        raise ValueError(f"Tuning defined for unconfigured models: {untuned}")
     return config
 
 
@@ -57,6 +60,13 @@ def get_model_params(config: dict, name: str) -> dict:
             f"Model '{name}' is not configured. Available: {sorted(models)}"
         )
     return dict(models[name] or {})
+
+
+def get_tuning_trials(config: dict, name: str) -> list[dict]:
+    """Full parameter sets to try: the base params with each trial's overrides applied."""
+    base = get_model_params(config, name)
+    overrides = (config.get("tuning") or {}).get(name) or [{}]
+    return [{**base, **(trial or {})} for trial in overrides]
 
 
 def build_classifier(name: str, params: dict):

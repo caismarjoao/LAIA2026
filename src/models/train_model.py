@@ -64,22 +64,22 @@ SRC_DIR = Path(__file__).resolve().parents[1]
 SELECTION_METRIC = "test_f1_macro"
 
 
-def log_evaluation(y_test, y_pred):
+def log_evaluation(y_test, y_pred, prefix="test"):
     """Regista no run ativo as métricas de validação/teste e os respetivos relatórios."""
     report = classification_report(y_test, y_pred, output_dict=True, zero_division=0)
     labels = unique_labels(y_test, y_pred)
 
     metrics = {
-        "test_accuracy": accuracy_score(y_test, y_pred),
-        "test_balanced_accuracy": balanced_accuracy_score(y_test, y_pred),
-        "test_precision_macro": report["macro avg"]["precision"],
-        "test_recall_macro": report["macro avg"]["recall"],
-        "test_f1_macro": report["macro avg"]["f1-score"],
-        "test_f1_weighted": report["weighted avg"]["f1-score"],
+        f"{prefix}_accuracy": accuracy_score(y_test, y_pred),
+        f"{prefix}_balanced_accuracy": balanced_accuracy_score(y_test, y_pred),
+        f"{prefix}_precision_macro": report["macro avg"]["precision"],
+        f"{prefix}_recall_macro": report["macro avg"]["recall"],
+        f"{prefix}_f1_macro": report["macro avg"]["f1-score"],
+        f"{prefix}_f1_weighted": report["weighted avg"]["f1-score"],
     }
     for label in labels:
         for metric in ("precision", "recall", "f1-score"):
-            metrics[f"test_{metric.replace('-score', '')}_class_{label}"] = report[
+            metrics[f"{prefix}_{metric.replace('-score', '')}_class_{label}"] = report[
                 str(label)
             ][metric]
     mlflow.log_metrics(metrics)
@@ -94,17 +94,8 @@ def log_evaluation(y_test, y_pred):
     return metrics
 
 
-def main():
-    project_root = Path.cwd()
-    data_path = project_root / "data" / "processed" / "bts.parquet"
-    model_dir = project_root / "models"
-    model_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"0. A ligar ao MLflow em {MLFLOW_TRACKING_URI}...")
-    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-    mlflow.set_experiment(MLFLOW_EXPERIMENT)
-
-    print("1. A carregar os dados pré-processados...")
+def load_dataset(data_path: Path) -> pd.DataFrame:
+    """Lê o Parquet pré-processado com as colunas de entrada do modelo e o alvo."""
     available_cols = set(pq.read_schema(data_path).names)
     base_non_date = [c for c in input_features if c != "FL_DATE"]
 
@@ -123,7 +114,7 @@ def main():
             dict(year=df["YEAR"], month=df["MONTH"], day=df["DAY_OF_MONTH"])
         ).dt.strftime("%Y-%m-%d")
 
-    df = df.astype(
+    return df.astype(
         {
             "CRS_DEP_TIME": "float32",
             "DISTANCE": "float32",
@@ -133,6 +124,20 @@ def main():
             "DELAY_CLASS": "int64",
         }
     )
+
+
+def main():
+    project_root = Path.cwd()
+    data_path = project_root / "data" / "processed" / "bts.parquet"
+    model_dir = project_root / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"0. A ligar ao MLflow em {MLFLOW_TRACKING_URI}...")
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+
+    print("1. A carregar os dados pré-processados...")
+    df = load_dataset(data_path)
 
     # 2. Divisão Temporal por Data Explícita (Issue #50)
     if COMPARE_RANDOM_SPLIT:
