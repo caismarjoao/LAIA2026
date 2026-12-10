@@ -27,6 +27,10 @@ def project_dir(tmp_path, monkeypatch):
             "PREV_SCHED_TURNAROUND": rng.uniform(30, 300, n),
             "PREV_GROUND_SLACK": rng.uniform(-30, 300, n),
             "PREV_LEG_STATUS": rng.choice([0, 1, 2], n),
+            "ORIGIN_ARR_COUNT": rng.integers(0, 50, n),
+            "ORIGIN_ARR_DELAY_MEAN": rng.normal(5, 20, n),
+            "ORIGIN_ARR_DELAY_MAX": rng.uniform(0, 200, n),
+            "ORIGIN_ARR_DELAYED_SHARE": rng.uniform(0, 1, n),
         }
     )
     (tmp_path / "data" / "processed").mkdir(parents=True)
@@ -73,15 +77,22 @@ def test_split_comparison_logs_three_scenarios(project_dir, monkeypatch):
     }
 
 
+@pytest.mark.parametrize(
+    "groups,expected_column",
+    [
+        ("previous_leg", "PREV_GROUND_SLACK"),
+        ("previous_leg,origin_delays", "ORIGIN_ARR_DELAYED_SHARE"),
+    ],
+)
 def test_feature_comparison_trains_baseline_and_extended_model(
-    project_dir, monkeypatch
+    project_dir, monkeypatch, groups, expected_column
 ):
     monkeypatch.setenv("MODEL_TYPE", "logistic_regression")
+    monkeypatch.setenv("FEATURE_GROUP", groups)
     compare_features.main()
 
     mlflow.set_tracking_uri(project_dir)
     runs = mlflow.search_runs(experiment_names=[compare_features.EXPERIMENT])
-    variants = set(runs["params.variant"].dropna())
-    assert variants == {"baseline", "baseline+previous_leg"}
-    extended = runs[runs["params.variant"] == "baseline+previous_leg"]
-    assert "PREV_GROUND_SLACK" in extended["params.features"].item()
+    assert set(runs["params.variant"].dropna()) == {"baseline", f"baseline+{groups}"}
+    extended = runs[runs["params.variant"] == f"baseline+{groups}"]
+    assert expected_column in extended["params.features"].item()

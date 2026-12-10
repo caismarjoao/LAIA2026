@@ -11,6 +11,7 @@ from src.data.merge_raw_csv import merge_csv_bts_flight
 from src.data.validate_data import validate_data
 from src.data.clean_data import clean_data
 from src.data.feature_engineering import feature_engineering
+from src.data.origin_delay_features import add_origin_delay_features
 from src.data.previous_leg_features import add_previous_leg_features
 
 PathLike = Union[str, Path]
@@ -50,10 +51,17 @@ def preprocess_data(
     # CLEAN DATA
     data = clean_data(data, config)
 
-    # PREVIOUS-LEG FEATURES (Issue #55): uses outcomes of earlier legs only,
-    # after cancelled/diverted legs are removed.
-    if config.get("previous_leg"):
-        data = add_previous_leg_features(data, **config["previous_leg"])
+    # FEATURES FROM OTHER FLIGHTS (#55, #54): only outcomes known before the
+    # prediction time, computed after cancelled/diverted legs are removed.
+    lead_minutes = config.get("prediction", {}).get("lead_minutes")
+    for section, add_features in (
+        ("previous_leg", add_previous_leg_features),
+        ("origin_delays", add_origin_delay_features),
+    ):
+        if config.get(section) is not None:
+            if lead_minutes is None:
+                raise ValueError(f"'{section}' needs prediction.lead_minutes")
+            data = add_features(data, lead_minutes=lead_minutes, **config[section])
     remove_after = (
         config.get("schema", {}).get("columns", {}).get("remove_after_features", [])
     )
