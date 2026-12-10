@@ -41,6 +41,9 @@ flight-delay-prediction/
 │   │   ├── main.py                    # API para disponibilizar o modelo em produção
 │   │   └── schemas.py                 # Definição dos formatos de entrada e saída da API
 │   │
+│   ├── monitoring/
+│   │   └── drift.py                   # Drift das features de entrada (PSI/KS/qui-quadrado, categorias novas)
+│   │
 │   └── utils/
 │       ├── config.py                  # Gestão de configurações globais do projeto
 │       └── logger.py                  # Configuração de logs para monitorização e debugging
