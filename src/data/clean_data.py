@@ -3,10 +3,12 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import (
     OneHotEncoder,
-    OrdinalEncoder,
+    TargetEncoder,
     FunctionTransformer,
     StandardScaler,
 )
+
+from src.data.calendar_features import DERIVED_CALENDAR_FEATURES
 
 
 def filter_flights(data, config):
@@ -32,33 +34,37 @@ def converter_para_texto(df):
     return df.where(df.isna(), df.astype(str))
 
 
-# 1. Features definidas após EDA (Removidas as variáveis de Data Leakage)
+# Features numéricas processadas pelo ColumnTransformer (raw + derivadas de FL_DATE, sem YEAR)
 numeric_features = [
-    "YEAR",
-    "QUARTER",
-    "MONTH",
-    "DAY_OF_MONTH",
-    "DAY_OF_WEEK",
-    "OP_CARRIER_FL_NUM",
     "CRS_DEP_TIME",
     "DISTANCE",
+    *DERIVED_CALENDAR_FEATURES,
 ]
 
 low_card_categorical = ["OP_UNIQUE_CARRIER"]
-high_card_categorical = ["TAIL_NUM", "ORIGIN_AIRPORT_ID", "DEST_AIRPORT_ID"]
+high_card_categorical = [
+    "TAIL_NUM",
+    "ORIGIN_AIRPORT_ID",
+    "DEST_AIRPORT_ID",
+    "OP_CARRIER_FL_NUM",
+]
 
-# 2. Pipeline Numérico (Mediana + Normalização)
+# Lista exata de features de entrada (antes de derivar FL_DATE)
+input_features = [
+    "FL_DATE",
+    "CRS_DEP_TIME",
+    "DISTANCE",
+    *low_card_categorical,
+    *high_card_categorical,
+]
+
 numeric_transformer = Pipeline(
     steps=[
         ("imputer", SimpleImputer(strategy="median")),
-        (
-            "scaler",
-            StandardScaler(),
-        ),  # <--- Esta é a linha que fecha a tua tarefa da Normalização!
+        ("scaler", StandardScaler()),
     ]
 )
 
-# 3. Pipeline OneHotEncoder
 onehot_transformer = Pipeline(
     steps=[
         ("to_string", FunctionTransformer(converter_para_texto)),
@@ -67,23 +73,25 @@ onehot_transformer = Pipeline(
     ]
 )
 
-# 4. Pipeline OrdinalEncoder
-ordinal_transformer = Pipeline(
+target_enc_transformer = Pipeline(
     steps=[
         ("to_string", FunctionTransformer(converter_para_texto)),
         ("imputer", SimpleImputer(strategy="constant", fill_value="UNKNOWN")),
         (
-            "ordinal",
-            OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1),
+            "target_enc",
+            TargetEncoder(
+                target_type="auto",
+                smooth="auto",
+                cv=5,
+            ),
         ),
     ]
 )
 
-# 5. Juntar os 3 blocos no ColumnTransformer final
 preprocessor = ColumnTransformer(
     transformers=[
         ("num", numeric_transformer, numeric_features),
         ("cat_onehot", onehot_transformer, low_card_categorical),
-        ("cat_ordinal", ordinal_transformer, high_card_categorical),
+        ("cat_target", target_enc_transformer, high_card_categorical),
     ]
 )

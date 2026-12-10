@@ -4,7 +4,11 @@ The allowlist (MODEL_FEATURES) is the critical anti-leakage mechanism:
 the endpoint cannot pass any other flight attributes to the model.
 """
 
-from src.inference.schemas import CLASS_LABELS, MODEL_FEATURES
+from src.inference.schemas import (
+    CLASS_LABELS,
+    MODEL_FEATURES,
+    SUPPORTED_FEATURE_CONTRACTS,
+)
 
 # Post-departure, outcome, and target fields are prohibited in the input.
 # Expand this list if your actual dataset uses other leakage-prone names.
@@ -43,7 +47,10 @@ def assert_model_contract(model):
         )
 
     actual = list(model.feature_names_in_)
-    expected = list(MODEL_FEATURES)
+    expected = next(
+        (list(c) for c in SUPPORTED_FEATURE_CONTRACTS if set(c) == set(actual)),
+        list(MODEL_FEATURES),
+    )
     forbidden = sorted(set(actual) & LEAKAGE_FEATURES)
     if forbidden:
         raise RuntimeError(
