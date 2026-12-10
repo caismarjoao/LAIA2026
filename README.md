@@ -69,6 +69,7 @@ flight-delay-prediction/
 │
 ├── docker-compose.yml                 # Configuração de múltiplos serviços Docker
 ├── requirements.txt                   # Dependências Python necessárias para executar o projeto
+├── requirements-notebooks.txt         # Dependências extra para executar os notebooks (EDA, SHAP)
 ├── Makefile                           # Automatização de comandos frequentes (train, test, deploy)
 ├── .gitignore                         # Ficheiros e pastas excluídos do controlo de versão
 └── README.md                          # Documentação principal do projeto
