@@ -1,5 +1,21 @@
+"""Treino multi-modelo com registo no MLflow (Issue #59).
+
+Uma execução treina todos os modelos configurados em configs/models.yaml com
+o mesmo split, a mesma amostra de treino e a mesma seed. Cada modelo fica num
+run MLflow próprio (nested), dentro de um run pai que guarda os parâmetros
+comuns e a tabela de comparação (comparison/models.csv).
+
+Os modelos treinados ficam guardados apenas no MLflow (artifacts de cada run).
+O melhor modelo (SELECTION_METRIC) é registado no Model Registry e promovido a
+champion se superar o atual; a API carrega o champion.
+
+Uso: python -m src.models.train_model
+  TRAIN_FRACTION=0.2  SPLIT_DATE=2023-07-01  COMPARE_RANDOM_SPLIT=false
+"""
+
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -48,20 +64,25 @@ SPLIT_DATE = os.environ.get("SPLIT_DATE", DEFAULT_SPLIT_DATE)
 COMPARE_RANDOM_SPLIT = os.environ.get("COMPARE_RANDOM_SPLIT", "false").lower() == "true"
 RANDOM_STATE = 42
 
-MODELS_CONFIG = load_models_config()
-# MODEL_NAME is already the Registry name (promote_model/model_loader), so the
-# model type uses its own variable.
-MODEL_TYPE = os.environ.get("MODEL_TYPE") or MODELS_CONFIG["default_model"]
-
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
-MLFLOW_EXPERIMENT = (
-    os.environ.get("MLFLOW_EXPERIMENT_NAME") or "flight_delay_class_rf_baseline"
-)
+MLFLOW_EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT_NAME") or "flight_delay_training"
 MLFLOW_REGISTERED_MODEL = model_name()
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 
 SELECTION_METRIC = "test_f1_macro"
+
+# Colunas mostradas primeiro na tabela de comparação; as restantes métricas vêm a seguir.
+COMPARISON_COLUMNS = [
+    "model",
+    SELECTION_METRIC,
+    "test_accuracy",
+    "test_balanced_accuracy",
+    "test_f1_weighted",
+    "train_time_seconds",
+    "model_size_mb",
+    "run_id",
+]
 
 
 def log_evaluation(y_test, y_pred, prefix="test"):
@@ -130,11 +151,78 @@ def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
     )
 
 
+def serialized_size_mb(pipeline) -> float:
+    """Tamanho do pipeline serializado com joblib, em MB."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "model.joblib"
+        joblib.dump(pipeline, path)
+        return path.stat().st_size / 1024**2
+
+
+def train_and_log_model(name, params, X_train, y_train, X_test, y_test, shared_params):
+    """Treina um modelo num run MLflow nested e devolve a sua linha da comparação."""
+    pipeline = build_pipeline(name, params)
+    classifier = pipeline.named_steps["classifier"]
+
+    with mlflow.start_run(run_name=name, nested=True) as run:
+        mlflow.set_tag("model_name", name)
+        mlflow.log_params(
+            {
+                **classifier.get_params(),
+                "model_name": name,
+                "model_type": type(classifier).__name__,
+                **shared_params,
+            }
+        )
+
+        inicio_treino = time.perf_counter()
+        pipeline.fit(X_train, y_train)
+        train_time = time.perf_counter() - inicio_treino
+
+        y_pred = pipeline.predict(X_test)
+        metrics = log_evaluation(y_test, y_pred)
+        size_mb = serialized_size_mb(pipeline)
+        mlflow.log_metrics({"train_time_seconds": train_time, "model_size_mb": size_mb})
+
+        input_example = X_test.head(5)
+        model_info = mlflow.sklearn.log_model(
+            sk_model=pipeline,
+            name="model",
+            signature=infer_signature(input_example, pipeline.predict(input_example)),
+            input_example=input_example,
+            code_paths=[str(SRC_DIR)],
+            skops_trusted_types=SKOPS_TRUSTED_TYPES,
+        )
+
+    print(
+        f"   -> {name}: {SELECTION_METRIC}={metrics[SELECTION_METRIC]:.4f} | "
+        f"accuracy={metrics['test_accuracy']:.4f} | "
+        f"treino {train_time:.1f}s | {size_mb:.1f} MB"
+    )
+    return {
+        "model": name,
+        "run_id": run.info.run_id,
+        "model_uri": model_info.model_uri,
+        "train_time_seconds": train_time,
+        "model_size_mb": size_mb,
+        **metrics,
+    }
+
+
+def comparison_table(rows: list[dict]) -> pd.DataFrame:
+    table = pd.DataFrame(rows).sort_values(SELECTION_METRIC, ascending=False)
+    first = [c for c in COMPARISON_COLUMNS if c in table.columns]
+    return table[first + [c for c in table.columns if c not in first]]
+
+
 def main():
     project_root = Path.cwd()
     data_path = project_root / "data" / "processed" / "bts.parquet"
-    model_dir = project_root / "models"
-    model_dir.mkdir(parents=True, exist_ok=True)
+
+    # Treina sempre todos os modelos configurados; a escolha do melhor é feita no fim.
+    models_config = load_models_config()
+    model_names = list(models_config["models"])
+    print(f"Modelos a treinar: {', '.join(model_names)}")
 
     print(f"0. A ligar ao MLflow em {MLFLOW_TRACKING_URI}...")
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
@@ -143,7 +231,7 @@ def main():
     print("1. A carregar os dados pré-processados...")
     df = load_dataset(data_path)
 
-    # 2. Divisão Temporal por Data Explícita (Issue #50)
+    # 2. Divisão Temporal por Data Explícita (Issue #50) — feita uma vez, igual para todos os modelos
     if COMPARE_RANDOM_SPLIT:
         print("2. A executar Random Split (apenas para comparação no relatório)...")
         train_df, test_df, datas_split = random_split_comparison(
@@ -175,95 +263,111 @@ def main():
         f"   -> Treino: {len(X_train)} voos ({TRAIN_FRACTION:.0%} de {total_treino}) | Validação: {len(X_test)} voos"
     )
 
-    # 3. Pipeline Final (fit executado APENAS em X_train)
-    print(f"3. A inicializar o modelo '{MODEL_TYPE}' (configs/models.yaml)...")
-    model_params = get_model_params(MODELS_CONFIG, MODEL_TYPE)
-    pipeline = build_pipeline(MODEL_TYPE, model_params)
-    classifier = pipeline.named_steps["classifier"]
+    # Parâmetros comuns, registados no run pai e em cada run de modelo para
+    # se poder confirmar no MLflow que todos usaram os mesmos dados.
+    shared_params = {
+        "data_path": str(data_path.relative_to(project_root)),
+        "random_state": RANDOM_STATE,
+        "train_fraction": TRAIN_FRACTION,
+        "n_train_before_sampling": total_treino,
+        "n_train": len(X_train),
+        "n_val": len(X_test),
+        **datas_split,
+        "input_features": input_features,
+        "numeric_features": numeric_features,
+        "low_card_categorical": low_card_categorical,
+        "high_card_categorical": high_card_categorical,
+    }
 
     split_label = (
         "random_split_comparison" if COMPARE_RANDOM_SPLIT else "temporal_split"
     )
-    run_name = f"{MODEL_TYPE}_{split_label}"
 
-    with mlflow.start_run(run_name=run_name) as run:
+    with mlflow.start_run(run_name=f"multi_model_{split_label}") as parent_run:
         mlflow.log_params(
             {
-                **classifier.get_params(),
-                "model_name": MODEL_TYPE,
-                "model_type": type(classifier).__name__,
-                "data_path": str(data_path.relative_to(project_root)),
-                "train_fraction": TRAIN_FRACTION,
-                "n_train_before_sampling": total_treino,
-                "n_train": len(X_train),
-                "n_val": len(X_test),
-                **datas_split,
-                "input_features": input_features,
-                "numeric_features": numeric_features,
-                "low_card_categorical": low_card_categorical,
-                "high_card_categorical": high_card_categorical,
+                **shared_params,
+                "models": model_names,
+                "selection_metric": SELECTION_METRIC,
             }
         )
 
-        print("4. A treinar o modelo (encoders/scalers ajustados apenas no treino)...")
-        inicio_treino = time.perf_counter()
-        pipeline.fit(X_train, y_train)
-        mlflow.log_metric("train_time_seconds", time.perf_counter() - inicio_treino)
+        # 3-4. Um run nested por modelo, todos com os mesmos X_train/X_test
+        print(f"3. A treinar {len(model_names)} modelo(s) (configs/models.yaml)...")
+        rows = [
+            train_and_log_model(
+                name,
+                get_model_params(models_config, name),
+                X_train,
+                y_train,
+                X_test,
+                y_test,
+                shared_params,
+            )
+            for name in model_names
+        ]
+        best_row = max(rows, key=lambda row: row[SELECTION_METRIC])
 
-        print("5. A avaliar o modelo no conjunto de validação temporal...")
-        y_pred = pipeline.predict(X_test)
+        print("4. A registar a tabela de comparação no run pai...")
+        table = comparison_table(rows)
+        mlflow.log_text(table.to_csv(index=False), "comparison/models.csv")
+        mlflow.set_tag("best_model", best_row["model"])
+        mlflow.set_tag("best_run_id", best_row["run_id"])
+        mlflow.log_metric(f"best_{SELECTION_METRIC}", best_row[SELECTION_METRIC])
 
-        acc = accuracy_score(y_test, y_pred)
-        print(f"\n--- Resultados ({datas_split['split_strategy']}) ---")
-        print(f"Accuracy: {acc:.2%}")
-        print("\nRelatório Detalhado:")
-        print(classification_report(y_test, y_pred))
-        metrics = log_evaluation(y_test, y_pred)
+        print(f"\n--- Comparação ({datas_split['split_strategy']}) ---")
+        with pd.option_context("display.width", 200, "display.max_columns", None):
+            print(
+                table[[c for c in COMPARISON_COLUMNS if c in table]]
+                .round(4)
+                .to_string(index=False)
+            )
+        print(
+            f"\nMelhor modelo: {best_row['model']} ({SELECTION_METRIC}={best_row[SELECTION_METRIC]:.4f})"
+        )
 
         # Não promover nem sobrescrever o modelo oficial se for apenas o run de comparação aleatória
         if COMPARE_RANDOM_SPLIT:
             print("Run de comparação aleatória concluído e registado no MLflow.")
             return
 
-        model_path = model_dir / "baseline_model.pkl"
-        print(f"\n6. A guardar o modelo final em: {model_path}")
-        joblib.dump(pipeline, model_path)
-
-        print("7. A registar o modelo no MLflow...")
-        input_example = X_test.head(5)
-        model_info = mlflow.sklearn.log_model(
-            sk_model=pipeline,
-            name="model",
-            signature=infer_signature(input_example, pipeline.predict(input_example)),
-            input_example=input_example,
-            code_paths=[str(SRC_DIR)],
-            skops_trusted_types=SKOPS_TRUSTED_TYPES,
-            registered_model_name=MLFLOW_REGISTERED_MODEL,
+        print(f"\n5. A registar '{best_row['model']}' no Model Registry...")
+        model_version = mlflow.register_model(
+            best_row["model_uri"], MLFLOW_REGISTERED_MODEL
         )
 
-        print(f"8. A comparar com o champion atual ({SELECTION_METRIC})...")
+        print(f"6. A comparar com o champion atual ({SELECTION_METRIC})...")
         is_champion = promote_if_better(
             MLFLOW_REGISTERED_MODEL,
-            model_info.registered_model_version,
-            metrics[SELECTION_METRIC],
+            model_version.version,
+            best_row[SELECTION_METRIC],
             SELECTION_METRIC,
         )
 
         metrics_path = project_root / "outputs" / "metrics.json"
-        print(f"9. A guardar as métricas em: {metrics_path}")
+        print(f"7. A guardar as métricas em: {metrics_path}")
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
         with open(metrics_path, "w") as f:
             json.dump(
                 {
-                    "run_id": run.info.run_id,
-                    "model_version": model_info.registered_model_version,
-                    "test_macro_f1": metrics["test_f1_macro"],
+                    "parent_run_id": parent_run.info.run_id,
+                    "run_id": best_row["run_id"],
+                    "best_model": best_row["model"],
+                    "model_version": model_version.version,
+                    "test_macro_f1": best_row[SELECTION_METRIC],
                     "is_champion": is_champion,
+                    "models": {
+                        r["model"]: {
+                            "run_id": r["run_id"],
+                            "test_macro_f1": r[SELECTION_METRIC],
+                        }
+                        for r in rows
+                    },
                 },
                 f,
                 indent=2,
             )
-    print("Sucesso! Pipeline temporal concluído.")
+    print("Sucesso! Treino multi-modelo concluído.")
 
 
 if __name__ == "__main__":
