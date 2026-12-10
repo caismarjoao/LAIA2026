@@ -17,6 +17,7 @@ Design decisions:
   return 422 with the location of the problem (e.g. instances.3.DISTANCE).
 """
 
+import re
 from datetime import date, datetime
 from typing import Any, Literal
 
@@ -62,6 +63,11 @@ CLASS_LABELS = {0: "on_time", 1: "moderate_delay", 2: "severe_delay"}
 DelayCategory = Literal["on_time", "moderate_delay", "severe_delay"]
 
 MAX_INSTANCES = 10_000
+
+# Request ids are stored and logged, so only short, plain ids are accepted
+# (the leaderboard sends UUIDs). Same rule for the X-Request-ID header.
+REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
+MODE_PATTERN = re.compile(r"[a-z_-]{1,32}")
 
 # Formats seen in BTS exports: ISO ("2025-05-15") and the TranStats CSV format.
 _DATE_FORMATS = ("%Y-%m-%d", "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y")
@@ -155,14 +161,91 @@ class FlightInstance(BaseModel):
         return {name: values[name] for name in _ALL_FEATURES}
 
 
+def clean_request_id(value: Any) -> str | None:
+    """The id if it is safe to store and log, otherwise None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if isinstance(value, str) and REQUEST_ID_PATTERN.fullmatch(value.strip()):
+        return value.strip()
+    return None
+
+
+def clean_mode(value: Any) -> str | None:
+    """'live' / 'sandbox' as sent (lower-cased); unusable values become None."""
+    if isinstance(value, str) and MODE_PATTERN.fullmatch(value.strip().lower()):
+        return value.strip().lower()
+    return None
+
+
 class ClassifyRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     # An empty list is valid and returns an empty list (one output per input).
     instances: list[FlightInstance] = Field(max_length=MAX_INSTANCES)
 
+    # Sent by the leaderboard with every request and repeated in the /labels
+    # delivery, so predictions and labels can be joined on request_id. Both are
+    # optional and never cause a 422: an unusable value is treated as missing.
+    request_id: str | None = None
+    mode: str | None = None
+
+    @field_validator("request_id", mode="before")
+    @classmethod
+    def _request_id(cls, value: Any) -> str | None:
+        return clean_request_id(value)
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _mode(cls, value: Any) -> str | None:
+        return clean_mode(value)
+
 
 class ClassifyResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     classifications: list[DelayCategory]
+
+
+class LabelsRequest(BaseModel):
+    """Delivery from the leaderboard to POST /labels, after a request is scored.
+
+    {"request_id": "...", "mode": "live" | "sandbox",
+     "labels": ["on_time", ...], "outcomes": [{"DEP_TIME": 851, ...}, ...]}
+
+    labels and outcomes have one element per instance of the original
+    /classify request, in the same order. Each outcome is kept as received;
+    its fields are typed when stored (prediction_log.OUTCOME_FIELDS), so one
+    odd value does not make the whole delivery invalid.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    request_id: str
+    mode: str | None = None
+    labels: list[DelayCategory] = Field(max_length=MAX_INSTANCES)
+    outcomes: list[dict[str, Any]] = Field(max_length=MAX_INSTANCES)
+
+    @field_validator("request_id", mode="before")
+    @classmethod
+    def _request_id(cls, value: Any) -> str:
+        # Same rule as /classify, otherwise the delivery could never be joined.
+        cleaned = clean_request_id(value)
+        if cleaned is None:
+            raise ValueError(
+                "request_id must be 1-64 characters from A-Z a-z 0-9 . _ -"
+            )
+        return cleaned
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _mode(cls, value: Any) -> str | None:
+        return clean_mode(value)
+
+    @model_validator(mode="after")
+    def same_length(self):
+        if len(self.labels) != len(self.outcomes):
+            raise ValueError(
+                f"labels ({len(self.labels)}) and outcomes ({len(self.outcomes)}) "
+                "must have one element per instance"
+            )
+        return self

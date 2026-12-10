@@ -1,4 +1,4 @@
-# API contract — `POST /classify`
+# API contract — `POST /classify` and `POST /labels`
 
 Implements the inference endpoint required by the assignment specification
 **mlops_project_flight.v1.1** (section 3.B). Code: [`schemas.py`](schemas.py),
@@ -8,9 +8,13 @@ Implements the inference endpoint required by the assignment specification
 
 `Content-Type: application/json`, body is a JSON object with an `instances` array.
 Each instance is a **raw BTS flight record** using the original BTS column names.
+The leaderboard also sends `request_id` and `mode` (`"live"` or `"sandbox"`);
+both are optional (see [Request id](#request-id)).
 
 ```json
 {
+  "request_id": "6f1c0a4e-5d0b-4f0e-9a52-1c5b0f6f9a11",
+  "mode": "live",
   "instances": [
     {
       "FL_DATE": "2025-05-15",
@@ -98,16 +102,24 @@ The API loads the model with alias `champion` from the MLflow Model Registry
 
 ## Request id
 
-Every response carries an `X-Request-ID` header. If the client sends an
-`X-Request-ID` (1–64 characters from `A-Z a-z 0-9 . _ -`), it is reused;
-otherwise a new random id is generated. The response body is not changed.
+Every response carries an `X-Request-ID` header with the id under which the
+request was logged. It is, in order of preference:
+
+1. the `request_id` in the `/classify` body (the leaderboard's id, which
+   `/labels` refers to later);
+2. the `X-Request-ID` header sent by the client;
+3. a new random id.
+
+Only ids of 1–64 characters from `A-Z a-z 0-9 . _ -` are used. Anything else
+(and an unknown `mode`) is treated as missing and **never causes a 422**. The
+response body is not changed.
 
 ## Prediction log
 
 Each classified flight is stored in a SQLite database
 ([`prediction_log.py`](prediction_log.py)) to be joined later with the delayed
-ground truth: `request_id`, `instance_index`, `received_at` (UTC), model name,
-alias and version, the prediction, the flight key (`fl_date`,
+ground truth: `request_id`, `instance_index`, `received_at` (UTC), `mode`,
+model name, alias and version, the prediction, the flight key (`fl_date`,
 `op_unique_carrier`, `op_carrier_fl_num`, `origin_airport_id`,
 `dest_airport_id`, `crs_dep_time`) and the exact features sent to the model.
 
@@ -118,7 +130,56 @@ alias and version, the prediction, the flight key (`fl_date`,
   dropped and logged, and `/classify` still answers normally.
 - Requests rejected with 422 or 500 are not logged (there is no prediction).
 - Retention: rows older than `PREDICTION_LOG_RETENTION_DAYS` (default 180,
-  `0` = keep everything) are deleted at startup and once a day.
+  `0` = keep everything) are deleted at startup and once a day, in both tables
+  (`predictions` and `labels`).
+- A database created before the `mode` column existed is migrated at startup.
+
+## `POST /labels`
+
+After a request is scored, the leaderboard sends its true labels and the
+post-flight outcomes to the same URL with `/classify` replaced by `/labels`
+(live: the day after the last flight date of the request; sandbox: right after
+the answer).
+
+```json
+{
+  "request_id": "6f1c0a4e-5d0b-4f0e-9a52-1c5b0f6f9a11",
+  "mode": "live",
+  "labels": ["on_time", "severe_delay"],
+  "outcomes": [
+    {"DEP_TIME": 851, "DEP_DELAY": -5.0, "ARR_DELAY": -11.0, "CARRIER_DELAY": null, "...": "..."},
+    {"DEP_TIME": 1832, "DEP_DELAY": 97.0, "ARR_DELAY": 88.0, "LATE_AIRCRAFT_DELAY": 82.0, "...": "..."}
+  ]
+}
+```
+
+`labels` and `outcomes` have one element per instance of the original request,
+in the same order. Outcome fields: `DEP_TIME`, `WHEELS_OFF`, `WHEELS_ON`,
+`ARR_TIME` (int, local hhmm), `DEP_DELAY`, `TAXI_OUT`, `TAXI_IN`, `ARR_DELAY`,
+`ACTUAL_ELAPSED_TIME`, `AIR_TIME` and the five `*_DELAY` causes (float,
+minutes; the causes are null unless `ARR_DELAY` ≥ 15).
+
+They are stored in the `labels` table of the same database, one row per
+instance: `request_id`, `instance_index`, `received_at`, `mode`, `label`, one
+typed column per outcome field and `outcome_json` (the outcome as received).
+Join with the predictions on `(request_id, instance_index)`:
+
+```sql
+SELECT p.mode, p.op_unique_carrier, p.prediction, l.label, l.arr_delay
+FROM predictions p JOIN labels l USING (request_id, instance_index)
+WHERE p.mode = 'live';
+```
+
+| Delivery | Status | Body |
+|---|---|---|
+| Valid, stored | 200 | `{"status": "received"}` |
+| Same `request_id` delivered again | 200 | `{"status": "received"}`; nothing is duplicated (`UNIQUE (request_id, instance_index)`, first delivery kept) |
+| Invalid (bad JSON, missing/unsafe `request_id`, unknown label, `labels` and `outcomes` of different length) | 200 | `{"status": "rejected"}`; a warning with the reason is logged. Resending the same body would not fix it |
+| Valid, but the database cannot be written | 503 | `{"status": "retry later"}`, so the leaderboard retries (up to 5 times) |
+| Prediction log disabled (`PREDICTION_LOG_PATH` unset) | 200 | `{"status": "received"}`, with a warning |
+
+An outcome value that is not a number is stored as `NULL` in its column (the
+raw value stays in `outcome_json`) instead of rejecting the whole delivery.
 
 ## Other endpoints
 

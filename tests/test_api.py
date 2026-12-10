@@ -74,13 +74,28 @@ def log_path(monkeypatch, tmp_path):
     return path
 
 
-def logged_rows(path):
+def logged_rows(path, table="predictions"):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
-        return [dict(r) for r in conn.execute("SELECT * FROM predictions ORDER BY id")]
+        return [dict(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
     finally:
         conn.close()
+
+
+@pytest.fixture
+def logged_app(monkeypatch, model, log_path):
+    """The app with the prediction log enabled.
+
+    Use it as `with TestClient(logged_app) as c:`; leaving the block runs the
+    shutdown, which flushes the queue before the database is read.
+    """
+    monkeypatch.setattr(
+        api_module,
+        "load_registered_model",
+        lambda: (model, {"name": "test-model", "alias": "champion", "version": "1"}),
+    )
+    return api_module.app
 
 
 def classify(client, *instances):
@@ -422,3 +437,145 @@ def test_prediction_log_failure_does_not_break_classify(client, monkeypatch):
 def test_openapi_lists_classify(client):
     paths = client.get("/openapi.json").json()["paths"]
     assert "post" in paths["/classify"]
+    assert "post" in paths["/labels"]
+
+
+# ---------- request_id and mode sent by the leaderboard in the body ----------
+
+LEADERBOARD_ID = "6f1c0a4e-5d0b-4f0e-9a52-1c5b0f6f9a11"
+
+
+def test_body_request_id_and_mode_are_logged(logged_app, log_path):
+    body = {"request_id": LEADERBOARD_ID, "mode": "sandbox", "instances": [INSTANCE]}
+    with TestClient(logged_app) as c:
+        response = c.post("/classify", json=body, headers={"X-Request-ID": "header-id"})
+    assert response.status_code == 200, response.text
+    # The body still follows the spec; the header returns the id that was used.
+    assert response.json() == {"classifications": ["on_time"]}
+    assert response.headers["X-Request-ID"] == LEADERBOARD_ID
+    rows = logged_rows(log_path)
+    assert [(r["request_id"], r["mode"]) for r in rows] == [(LEADERBOARD_ID, "sandbox")]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"request_id": None, "mode": None},
+        {"request_id": "x" * 65, "mode": "x" * 100},
+        {"request_id": {"nested": 1}, "mode": 3},
+    ],
+)
+def test_unusable_request_id_or_mode_never_reject_classify(client, extra):
+    response = client.post("/classify", json={"instances": [INSTANCE], **extra})
+    assert response.status_code == 200, response.text
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["X-Request-ID"])
+
+
+# ---------- POST /labels ----------
+
+
+def labels_body(request_id=LEADERBOARD_ID, mode="sandbox", **changes):
+    body = {
+        "request_id": request_id,
+        "mode": mode,
+        "labels": ["on_time", "severe_delay"],
+        "outcomes": [
+            {"DEP_TIME": 851, "DEP_DELAY": -5.0, "ARR_TIME": 1124, "ARR_DELAY": -11.0,
+             "CARRIER_DELAY": None, "LATE_AIRCRAFT_DELAY": None},
+            {"DEP_TIME": 1832, "DEP_DELAY": 97.0, "ARR_DELAY": 88.0,
+             "CARRIER_DELAY": 0.0, "NAS_DELAY": 6.0, "LATE_AIRCRAFT_DELAY": 82.0},
+        ],
+    }  # fmt: skip
+    return {**body, **changes}
+
+
+def test_labels_are_stored_and_join_with_predictions(logged_app, log_path):
+    classify_body = {
+        "request_id": LEADERBOARD_ID,
+        "mode": "sandbox",
+        "instances": [{**INSTANCE, "DISTANCE": d} for d in (600, 602)],
+    }
+    with TestClient(logged_app) as c:
+        assert c.post("/classify", json=classify_body).status_code == 200
+        response = c.post("/labels", json=labels_body())
+    assert response.status_code == 200
+    assert response.json() == {"status": "received"}
+
+    labels = logged_rows(log_path, "labels")
+    assert [(r["instance_index"], r["label"]) for r in labels] == [
+        (0, "on_time"),
+        (1, "severe_delay"),
+    ]
+    assert {(r["request_id"], r["mode"]) for r in labels} == {
+        (LEADERBOARD_ID, "sandbox")
+    }
+    assert (labels[1]["arr_delay"], labels[1]["late_aircraft_delay"]) == (88.0, 82.0)
+    assert labels[0]["carrier_delay"] is None
+
+    conn = sqlite3.connect(log_path)
+    try:
+        joined = conn.execute(
+            "SELECT p.prediction, l.label FROM predictions p "
+            "JOIN labels l USING (request_id, instance_index) ORDER BY p.instance_index"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert joined == [("on_time", "on_time"), ("severe_delay", "severe_delay")]
+
+
+def test_repeated_delivery_is_not_duplicated(logged_app, log_path):
+    with TestClient(logged_app) as c:
+        for _ in range(3):
+            assert c.post("/labels", json=labels_body()).status_code == 200
+    assert len(logged_rows(log_path, "labels")) == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        labels_body(labels=["on_time"]),  # one label for two outcomes
+        labels_body(labels=["late", "on_time"]),  # unknown category
+        labels_body(request_id="x" * 65),
+        {k: v for k, v in labels_body().items() if k != "request_id"},
+        labels_body(outcomes="not a list"),
+        [1, 2, 3],
+    ],
+)
+def test_invalid_delivery_is_logged_and_answered_200(
+    logged_app, log_path, caplog, body
+):
+    with caplog.at_level("WARNING", logger=api_module.logger.name):
+        with TestClient(logged_app) as c:
+            response = c.post("/labels", json=body)
+    assert response.status_code == 200
+    assert response.json() == {"status": "rejected"}
+    assert "Invalid /labels delivery" in caplog.text
+    assert logged_rows(log_path, "labels") == []
+
+
+def test_malformed_json_delivery_is_answered_200(client, caplog):
+    with caplog.at_level("WARNING", logger=api_module.logger.name):
+        response = client.post(
+            "/labels",
+            content=b'{"request_id": ',
+            headers={"Content-Type": "application/json"},
+        )
+    assert response.status_code == 200
+    assert "invalid JSON" in caplog.text
+
+
+def test_labels_answered_200_when_log_disabled(client):
+    # The `client` fixture runs without PREDICTION_LOG_PATH.
+    response = client.post("/labels", json=labels_body())
+    assert response.status_code == 200
+    assert response.json() == {"status": "received"}
+
+
+def test_storage_failure_asks_for_retry(client, monkeypatch):
+    class BrokenLogger:
+        def log_labels(self, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(client.app.state, "prediction_logger", BrokenLogger())
+    response = client.post("/labels", json=labels_body())
+    assert response.status_code == 503

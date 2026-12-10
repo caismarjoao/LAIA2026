@@ -175,6 +175,19 @@ for row in c.execute('SELECT model_version, prediction, COUNT(*) FROM prediction
 "
 ```
 
+Os labels que o leaderboard envia para o `POST /labels` ficam na tabela `labels` da mesma base. Para confirmar que estão a chegar e ver a accuracy por `mode` (`sandbox` ou `live`):
+
+```bash
+docker exec flight-delay-inference python -c "
+import sqlite3
+c = sqlite3.connect('/app/logs/predictions.db')
+print(c.execute('SELECT mode, COUNT(*), MAX(received_at) FROM labels GROUP BY mode').fetchall())
+print(c.execute('''SELECT p.mode, COUNT(*), AVG(p.prediction = l.label)
+                   FROM predictions p JOIN labels l USING (request_id, instance_index)
+                   GROUP BY p.mode''').fetchall())
+"
+```
+
 Para analisar no teu computador, cria primeiro uma cópia consistente. Não copies só o `predictions.db`: os registos mais recentes podem ainda estar no ficheiro `-wal`.
 
 ```bash

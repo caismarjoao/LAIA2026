@@ -1,10 +1,14 @@
-"""Persistent log of /classify predictions, for monitoring with delayed labels.
+"""Persistent log of /classify predictions and /labels deliveries.
 
-Every classified flight becomes one row in a SQLite database, so it can be
-joined later with the ground truth released after each round (join key:
-FL_DATE, OP_UNIQUE_CARRIER, OP_CARRIER_FL_NUM, ORIGIN_AIRPORT_ID).
+Every classified flight becomes one row in the `predictions` table of a SQLite
+database. The leaderboard later sends the true label and the post-flight
+outcomes of each flight to POST /labels; they go to the `labels` table of the
+same database. Join key: (request_id, instance_index), where request_id is the
+id the leaderboard sent with /classify and instance_index the position of the
+flight in that request. `mode` ("live" or "sandbox") keeps the January sandbox
+traffic out of live monitoring.
 
-Design:
+Design of the prediction log:
 - The endpoint only puts one item per request on a bounded in-memory queue
   (put_nowait, no I/O). A single background thread owns the SQLite connection,
   builds the rows and writes them in batches.
@@ -12,6 +16,10 @@ Design:
   write fails, the records are dropped, counted and reported in the log.
 - Retention: rows older than retention_days are deleted at startup and then
   once per cleanup_interval. 0 keeps everything.
+
+Labels are written synchronously (log_labels) on a short-lived connection:
+deliveries are rare and the caller needs to know whether they were stored.
+They are idempotent: a request_id delivered twice keeps the first delivery.
 """
 
 import json
@@ -28,12 +36,37 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RETENTION_DAYS = 180
 
-_SCHEMA = """
+# Post-flight fields the leaderboard sends in each element of "outcomes" and
+# their type (hhmm clock times are int, durations and delays in minutes are
+# float). They only exist after the flight, so they never reach the model;
+# they are stored for monitoring, drift analysis and continuous training.
+OUTCOME_FIELDS = {
+    "DEP_TIME": int,
+    "DEP_DELAY": float,
+    "TAXI_OUT": float,
+    "WHEELS_OFF": int,
+    "WHEELS_ON": int,
+    "TAXI_IN": float,
+    "ARR_TIME": int,
+    "ARR_DELAY": float,
+    "ACTUAL_ELAPSED_TIME": float,
+    "AIR_TIME": float,
+    "CARRIER_DELAY": float,
+    "WEATHER_DELAY": float,
+    "NAS_DELAY": float,
+    "SECURITY_DELAY": float,
+    "LATE_AIRCRAFT_DELAY": float,
+}
+
+# Tables first, indexes after the column migrations (an index on `mode` would
+# fail on a database created before that column existed).
+_TABLES = """
 CREATE TABLE IF NOT EXISTS predictions (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id        TEXT    NOT NULL,
     instance_index    INTEGER NOT NULL,
     received_at       TEXT    NOT NULL,
+    mode              TEXT,
     model_name        TEXT    NOT NULL,
     model_alias       TEXT,
     model_version     TEXT    NOT NULL,
@@ -46,21 +79,77 @@ CREATE TABLE IF NOT EXISTS predictions (
     crs_dep_time      INTEGER,
     features_json     TEXT    NOT NULL
 );
+CREATE TABLE IF NOT EXISTS labels (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id        TEXT    NOT NULL,
+    instance_index    INTEGER NOT NULL,
+    received_at       TEXT    NOT NULL,
+    mode              TEXT,
+    label             TEXT    NOT NULL,
+    dep_time            INTEGER,
+    dep_delay           REAL,
+    taxi_out            REAL,
+    wheels_off          INTEGER,
+    wheels_on           INTEGER,
+    taxi_in             REAL,
+    arr_time            INTEGER,
+    arr_delay           REAL,
+    actual_elapsed_time REAL,
+    air_time            REAL,
+    carrier_delay       REAL,
+    weather_delay       REAL,
+    nas_delay           REAL,
+    security_delay      REAL,
+    late_aircraft_delay REAL,
+    -- The outcome object exactly as received (also keeps any future field).
+    outcome_json      TEXT    NOT NULL,
+    UNIQUE (request_id, instance_index)
+);
+"""
+
+# Columns added after the first release, created on databases that lack them.
+_MIGRATIONS = {"predictions": {"mode": "TEXT"}}
+
+_INDEXES = """
 CREATE INDEX IF NOT EXISTS ix_predictions_received_at
     ON predictions (received_at);
 CREATE INDEX IF NOT EXISTS ix_predictions_request_id
     ON predictions (request_id);
 CREATE INDEX IF NOT EXISTS ix_predictions_join_key
     ON predictions (fl_date, op_unique_carrier, op_carrier_fl_num, origin_airport_id);
+CREATE INDEX IF NOT EXISTS ix_predictions_mode_received_at
+    ON predictions (mode, received_at);
+CREATE INDEX IF NOT EXISTS ix_labels_received_at
+    ON labels (received_at);
+CREATE INDEX IF NOT EXISTS ix_labels_mode_received_at
+    ON labels (mode, received_at);
 """
 
 _INSERT = """
 INSERT INTO predictions (
-    request_id, instance_index, received_at, model_name, model_alias,
+    request_id, instance_index, received_at, mode, model_name, model_alias,
     model_version, prediction, fl_date, op_unique_carrier, op_carrier_fl_num,
     origin_airport_id, dest_airport_id, crs_dep_time, features_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
+
+_LABEL_COLUMNS = [
+    "request_id",
+    "instance_index",
+    "received_at",
+    "mode",
+    "label",
+    *(name.lower() for name in OUTCOME_FIELDS),
+    "outcome_json",
+]
+# OR IGNORE + UNIQUE(request_id, instance_index): a retried delivery of the
+# same request does not duplicate rows (the first delivery is kept).
+_INSERT_LABEL = (
+    f"INSERT OR IGNORE INTO labels ({', '.join(_LABEL_COLUMNS)}) "
+    f"VALUES ({', '.join('?' * len(_LABEL_COLUMNS))})"
+)
+
+_RETAINED_TABLES = ("predictions", "labels")
 
 _STOP = object()
 
@@ -118,7 +207,7 @@ class PredictionLogger:
                 # auto_vacuum only takes effect on a new, empty database.
                 conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
                 conn.execute("PRAGMA journal_mode = WAL")
-                conn.executescript(_SCHEMA)
+                _create_schema(conn)
                 self._purge_expired(conn)
             finally:
                 conn.close()
@@ -162,6 +251,7 @@ class PredictionLogger:
         feature_names: list[str],
         flights: list[dict],
         predictions: list[str],
+        mode: str | None = None,
     ) -> bool:
         """Queue one request. Never blocks and never raises on a full queue."""
         if not flights:
@@ -171,6 +261,7 @@ class PredictionLogger:
         item = (
             request_id,
             format_timestamp(received_at),
+            mode,
             dict(model_info),
             list(feature_names),
             flights,
@@ -187,6 +278,41 @@ class PredictionLogger:
             )
             return False
         return True
+
+    def log_labels(
+        self,
+        *,
+        request_id: str,
+        mode: str | None,
+        received_at: datetime,
+        labels: list[str],
+        outcomes: list[dict],
+    ) -> tuple[int, int]:
+        """Store one /labels delivery in a single transaction.
+
+        Returns (stored, duplicates): rows written now and rows that were
+        already there from an earlier delivery of the same request_id.
+        Raises sqlite3.Error (or OSError) if the database cannot be written,
+        so the caller can ask the leaderboard to retry.
+        """
+        if not self._accepting:
+            raise RuntimeError("Prediction log is not running")
+        rows = list(
+            _label_rows(
+                request_id, mode, format_timestamp(received_at), labels, outcomes
+            )
+        )
+        if not rows:
+            return 0, 0
+        conn = self._connect()
+        try:
+            with conn:
+                before = conn.total_changes
+                conn.executemany(_INSERT_LABEL, rows)
+                stored = conn.total_changes - before
+        finally:
+            conn.close()
+        return stored, len(rows) - stored
 
     # ---------- writer thread ----------
 
@@ -242,7 +368,7 @@ class PredictionLogger:
         return batch, False
 
     def _write(self, conn: sqlite3.Connection, batch: list) -> None:
-        expected = sum(len(item[4]) for item in batch)
+        expected = sum(len(item[5]) for item in batch)
         try:
             rows = [row for item in batch for row in _rows_for_request(*item)]
             with conn:  # one transaction per batch
@@ -257,7 +383,7 @@ class PredictionLogger:
             item = self._queue.get()
             if item is _STOP:
                 return
-            self.dropped += len(item[4])
+            self.dropped += len(item[5])
 
     def _purge_expired(self, conn: sqlite3.Connection) -> int:
         if not self.retention_days:
@@ -265,24 +391,38 @@ class PredictionLogger:
         cutoff = format_timestamp(
             datetime.now(timezone.utc) - timedelta(days=self.retention_days)
         )
+        deleted = 0
         with conn:
-            deleted = conn.execute(
-                "DELETE FROM predictions WHERE received_at < ?", (cutoff,)
-            ).rowcount
+            for table in _RETAINED_TABLES:
+                deleted += conn.execute(
+                    f"DELETE FROM {table} WHERE received_at < ?", (cutoff,)
+                ).rowcount
         if deleted:
             conn.execute("PRAGMA incremental_vacuum")
             logger.info("Prediction log retention: deleted %d rows", deleted)
         return deleted
 
 
+def _create_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(_TABLES)
+    for table, columns in _MIGRATIONS.items():
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for column, sql_type in columns.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+                logger.info("Prediction log: added column %s.%s", table, column)
+    conn.executescript(_INDEXES)
+
+
 def _rows_for_request(
-    request_id, received_at, model_info, feature_names, flights, predictions
+    request_id, received_at, mode, model_info, feature_names, flights, predictions
 ):
     for index, (flight, prediction) in enumerate(zip(flights, predictions)):
         yield (
             request_id,
             index,
             received_at,
+            mode,
             str(model_info.get("name", "")),
             model_info.get("alias"),
             str(model_info.get("version", "")),
@@ -300,6 +440,38 @@ def _rows_for_request(
                 separators=(",", ":"),
             ),
         )
+
+
+def _label_rows(request_id, mode, received_at, labels, outcomes):
+    for index, (label, outcome) in enumerate(zip(labels, outcomes)):
+        yield (
+            request_id,
+            index,
+            received_at,
+            mode,
+            label,
+            *(
+                _as_number(outcome.get(name), kind)
+                for name, kind in OUTCOME_FIELDS.items()
+            ),
+            json.dumps(outcome, default=str, separators=(",", ":")),
+        )
+
+
+def _as_number(value, kind):
+    """Typed column value; anything that is not a finite number becomes NULL.
+
+    The raw value is still kept in outcome_json, so nothing is lost.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return int(number) if kind is int else number
 
 
 def _as_text(value):
