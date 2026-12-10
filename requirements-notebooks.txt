@@ -1,0 +1,6 @@
+# Dependências para executar os notebooks (EDA, SHAP), além das de treino.
+-r requirements-training.txt
+matplotlib==3.11.2
+seaborn==0.13.2
+shap==0.54.1
+ipykernel==7.4.0
