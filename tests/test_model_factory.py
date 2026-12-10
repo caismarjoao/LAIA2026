@@ -10,10 +10,16 @@ from src.models.model_factory import (
     SKOPS_TRUSTED_TYPES,
     build_pipeline,
     get_model_params,
+    get_tuning_trials,
     load_models_config,
 )
 
 CONFIG = load_models_config()
+TRIALS = [
+    (name, i, params)
+    for name in sorted(CONFIG["tuning"])
+    for i, params in enumerate(get_tuning_trials(CONFIG, name))
+]
 
 
 @pytest.fixture(scope="module")
@@ -77,3 +83,34 @@ def test_unknown_model_in_config_is_rejected(tmp_path):
 def test_unconfigured_model_is_rejected():
     with pytest.raises(ValueError, match="not configured"):
         get_model_params(CONFIG, "xgboost")
+
+
+@pytest.mark.parametrize(
+    "name,trial,params", TRIALS, ids=[f"{n}-{i}" for n, i, _ in TRIALS]
+)
+def test_every_tuning_trial_trains(name, trial, params, training_data):
+    """Catches typos/invalid values in configs/models.yaml before a long tuning run."""
+    X, y = training_data
+    build_pipeline(name, params).fit(X, y)
+
+
+def test_tuning_trials_override_only_given_params():
+    base = get_model_params(CONFIG, "random_forest")
+    trials = get_tuning_trials(CONFIG, "random_forest")
+
+    assert trials[0] == base
+    no_weight = next(t for t in trials if t["class_weight"] is None)
+    assert {k: v for k, v in no_weight.items() if k != "class_weight"} == {
+        k: v for k, v in base.items() if k != "class_weight"
+    }
+
+
+def test_tuning_for_unconfigured_model_is_rejected(tmp_path):
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "default_model: random_forest\nmodels:\n  random_forest: {}\n"
+        "tuning:\n  svm:\n    - {}\n"
+    )
+
+    with pytest.raises(ValueError, match="unconfigured"):
+        load_models_config(path)

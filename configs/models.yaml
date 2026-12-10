@@ -3,19 +3,26 @@
 # O modelo treinado é escolhido com a variável de ambiente MODEL_TYPE;
 # se não existir, usa-se `default_model`.
 # Os nomes têm de existir em MODEL_REGISTRY (src/models/model_factory.py).
+#
+# Parâmetros escolhidos pelo tuning do #64 (python -m src.models.tune_models),
+# por macro-F1 na validação temporal 2023-04..06. Teste (2023-07..12):
+#   hist_gradient_boosting 0.385 (16 MB) | random_forest 0.390 (178 MB) | logistic_regression 0.363
+# Sem class_weight todos caem para ~0.29 (= prever sempre on_time).
+# Default = HGB: macro-F1 equivalente ao RF (diferença dentro do ruído) e ~11x mais leve.
 
-default_model: random_forest
+default_model: hist_gradient_boosting
 
 models:
   random_forest:
     n_estimators: 50
-    max_depth: 10
+    max_depth: 16
+    min_samples_leaf: 20
     class_weight: balanced
     n_jobs: -1
     random_state: 42
 
   logistic_regression:
-    C: 1.0
+    C: 10.0
     max_iter: 500
     class_weight: balanced
     random_state: 42
@@ -23,7 +30,31 @@ models:
   hist_gradient_boosting:
     learning_rate: 0.1
     max_iter: 200
-    max_leaf_nodes: 31
+    max_leaf_nodes: 63
     early_stopping: true
     class_weight: balanced
     random_state: 42
+
+# Tuning leve (Issue #64): lista explícita de tentativas por modelo.
+# Cada entrada substitui apenas esses parâmetros nos valores de `models`.
+# `{}` = configuração base; `class_weight: null` mede o efeito do desbalanceamento.
+tuning:
+  random_forest:
+    - {}
+    - {class_weight: null}
+    - {class_weight: balanced_subsample}
+    - {max_depth: 10, min_samples_leaf: 1}
+    - {max_depth: 20, min_samples_leaf: 50}
+
+  logistic_regression:
+    - {}
+    - {class_weight: null}
+    - {C: 0.1}
+    - {C: 1.0}
+
+  hist_gradient_boosting:
+    - {}
+    - {class_weight: null}
+    - {learning_rate: 0.05, max_iter: 400}
+    - {max_leaf_nodes: 31}
+    - {l2_regularization: 1.0}
