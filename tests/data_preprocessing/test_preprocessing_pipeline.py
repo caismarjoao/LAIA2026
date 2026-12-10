@@ -88,3 +88,46 @@ def test_print_parquet_summary_raises_error_for_missing_file():
     """Valida que a função utilitária reporta erro se o parquet não existir."""
     with pytest.raises(FileNotFoundError, match="Parquet file does not exist"):
         print_parquet_summary(Path("caminho/inventado/nao_existe.parquet"))
+
+
+def test_previous_leg_features_added_and_arr_delay_never_saved(tmp_path):
+    """Issue #55: ARR_DELAY feeds the previous-leg features but never reaches the Parquet."""
+    raw = pd.DataFrame(
+        {
+            "FL_DATE": ["2023-03-10"] * 3,
+            "TAIL_NUM": ["N1", "N1", "N2"],
+            "ORIGIN_AIRPORT_ID": [1, 2, 1],
+            "DEST_AIRPORT_ID": [2, 3, 2],
+            "CRS_DEP_TIME": [800, 1100, 900],
+            "CRS_ARR_TIME": [930, 1230, 1030],
+            "CRS_ELAPSED_TIME": [90.0, 90.0, 90.0],
+            "ARR_DELAY": [20.0, -5.0, 70.0],
+            "ARR_DELAY_NEW": [20.0, 0.0, 70.0],
+            "CANCELLED": [0, 0, 0],
+            "DIVERTED": [0, 0, 0],
+        }
+    )
+    config = {
+        "schema": {
+            "required_columns": ["ARR_DELAY_NEW"],
+            "columns": {"remove": [], "remove_after_features": ["ARR_DELAY"]},
+        },
+        "filters": {"include": {"CANCELLED": [0], "DIVERTED": [0]}},
+        "previous_leg": {"lead_minutes": 0, "max_gap_hours": 24},
+        "target": {
+            "input_column": "ARR_DELAY_NEW",
+            "output_column": "DELAY_CLASS",
+            "classes": {"0": {"min": None, "max": 14}, "1": {"min": 15, "max": None}},
+        },
+    }
+    output = tmp_path / "bts.parquet"
+    with patch(
+        "src.data.preprocessing_pipeline.merge_csv_bts_flight", return_value=raw
+    ), patch("src.data.preprocessing_pipeline.load_config", return_value=config):
+        processed = preprocess_data(tmp_path, tmp_path / "c.yaml", output)
+
+    saved = pd.read_parquet(output)
+    assert "ARR_DELAY" not in saved.columns
+    assert saved.loc[1, "PREV_ARR_DELAY"] == 20
+    assert saved.loc[1, "PREV_LEG_STATUS"] == 1
+    assert len(saved) == len(processed) == 3

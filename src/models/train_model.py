@@ -94,19 +94,23 @@ def log_evaluation(y_test, y_pred, prefix="test"):
     return metrics
 
 
-def load_dataset(data_path: Path) -> pd.DataFrame:
+def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
     """Lê o Parquet pré-processado com as colunas de entrada do modelo e o alvo."""
     available_cols = set(pq.read_schema(data_path).names)
     base_non_date = [c for c in input_features if c != "FL_DATE"]
 
     if "FL_DATE" in available_cols:
-        read_cols = list(dict.fromkeys(input_features + ["DELAY_CLASS"]))
+        read_cols = list(
+            dict.fromkeys(input_features + list(extra_columns) + ["DELAY_CLASS"])
+        )
         df = pd.read_parquet(data_path, columns=read_cols)
         df["FL_DATE"] = pd.to_datetime(df["FL_DATE"]).dt.strftime("%Y-%m-%d")
     else:
         read_cols = list(
             dict.fromkeys(
-                base_non_date + ["YEAR", "MONTH", "DAY_OF_MONTH", "DELAY_CLASS"]
+                base_non_date
+                + list(extra_columns)
+                + ["YEAR", "MONTH", "DAY_OF_MONTH", "DELAY_CLASS"]
             )
         )
         df = pd.read_parquet(data_path, columns=read_cols)

@@ -29,6 +29,7 @@ flight-delay-prediction/
 │   │   ├── validate_data.py           # Validação de estrutura, tipos, missing values e regras de qualidade
 │   │   ├── clean_data.py              # Limpeza dos dados e tratamento de inconsistências
 │   │   ├── feature_engineering.py     # Criação e transformação das variáveis utilizadas pelo modelo
+│   │   ├── previous_leg_features.py   # Voo anterior do mesmo avião (atraso, rotação, folga) – ver docs/features.md
 │   │   └── preprocessing_pipeline.py  # Pipeline completo de pré-processamento reutilizado no treino e produção
 │   │
 │   ├── models/

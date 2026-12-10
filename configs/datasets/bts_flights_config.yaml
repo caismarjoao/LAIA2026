@@ -31,7 +31,16 @@ schema:
     remove:
       - FLIGHTS
       - ARR_TIME
+    # Needed by the previous-leg features (earlier legs only), then always
+    # dropped before saving: never a model input.
+    remove_after_features:
       - ARR_DELAY
+
+# Issue #55: previous leg of the same aircraft at the origin airport.
+# lead_minutes = how long before CRS_DEP_TIME the prediction is made.
+previous_leg:
+  lead_minutes: 0
+  max_gap_hours: 24
 
 filters:
   include:
