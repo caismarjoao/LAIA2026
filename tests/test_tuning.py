@@ -1,0 +1,67 @@
+import mlflow
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.models import compare_splits, tune_models
+
+
+@pytest.fixture
+def project_dir(tmp_path, monkeypatch):
+    """Minimal processed dataset spanning the tuning/test cut-offs and a throwaway MLflow."""
+    rng = np.random.default_rng(0)
+    n = 3000
+    dates = pd.Timestamp("2022-01-01") + pd.to_timedelta(rng.integers(0, 730, n), "D")
+    df = pd.DataFrame(
+        {
+            "FL_DATE": [f"{d.month}/{d.day}/{d.year} 12:00:00 AM" for d in dates],
+            "CRS_DEP_TIME": rng.integers(0, 2359, n),
+            "DISTANCE": rng.uniform(100, 3000, n),
+            "OP_UNIQUE_CARRIER": rng.choice(["AA", "WN", "DL"], n),
+            "TAIL_NUM": rng.choice([f"N{i}" for i in range(30)], n),
+            "ORIGIN_AIRPORT_ID": rng.choice([10135, 10397, 11292], n),
+            "DEST_AIRPORT_ID": rng.choice([10135, 10397, 11292], n),
+            "OP_CARRIER_FL_NUM": rng.integers(1, 200, n),
+            "DELAY_CLASS": rng.choice([0, 1, 2], n, p=[0.7, 0.2, 0.1]),
+        }
+    )
+    (tmp_path / "data" / "processed").mkdir(parents=True)
+    df.to_parquet(tmp_path / "data" / "processed" / "bts.parquet")
+
+    uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tune_models, "MLFLOW_TRACKING_URI", uri)
+    monkeypatch.setattr(compare_splits, "MLFLOW_TRACKING_URI", uri)
+    monkeypatch.setattr(tune_models, "TUNE_FRACTION", 1.0)
+    monkeypatch.setattr(tune_models, "FINAL_TRAIN_FRACTION", 1.0)
+    monkeypatch.setattr(compare_splits, "TRAIN_FRACTION", 1.0)
+    return uri
+
+
+def test_tuning_logs_every_trial_and_one_test_run_per_model(project_dir, monkeypatch):
+    monkeypatch.setenv("TUNE_MODELS", "logistic_regression")
+    tune_models.main()
+
+    mlflow.set_tracking_uri(project_dir)
+    runs = mlflow.search_runs(experiment_names=[tune_models.EXPERIMENT])
+    stages = runs["params.stage"].value_counts().to_dict()
+    n_trials = len(
+        tune_models.get_tuning_trials(
+            tune_models.load_models_config(), "logistic_regression"
+        )
+    )
+    assert stages == {"tuning": n_trials, "final": 1}
+    assert runs["metrics.val_f1_macro"].notna().sum() == n_trials
+
+
+def test_split_comparison_logs_three_scenarios(project_dir, monkeypatch):
+    monkeypatch.setenv("MODEL_TYPE", "logistic_regression")
+    compare_splits.main()
+
+    mlflow.set_tracking_uri(project_dir)
+    runs = mlflow.search_runs(experiment_names=[compare_splits.EXPERIMENT])
+    assert set(runs["params.scenario"].dropna()) == {
+        "A_random_split_estimate",
+        "B_temporal_split_estimate",
+        "C_actual_future",
+    }
