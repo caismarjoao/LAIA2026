@@ -107,6 +107,24 @@ STORE_COLUMNS = IDENTITY + [
     "DEP_DELAY",
     "TAXI_OUT",
 ]
+# Fixed types: a month whose raw CSV had a missing flight number is read as
+# float, and days of different months could not be concatenated.
+STORE_SCHEMA = pa.schema(
+    [
+        ("FL_DATE", pa.string()),
+        ("OP_UNIQUE_CARRIER", pa.string()),
+        ("OP_CARRIER_FL_NUM", pa.int64()),
+        ("ORIGIN_AIRPORT_ID", pa.int64()),
+        ("CRS_DEP_TIME", pa.int64()),
+        ("TAIL_NUM", pa.string()),
+        ("DEST_AIRPORT_ID", pa.int64()),
+        ("CRS_ARR_TIME", pa.int64()),
+        ("CRS_ELAPSED_TIME", pa.float64()),
+        ("ARR_DELAY", pa.float64()),
+        ("DEP_DELAY", pa.float64()),
+        ("TAXI_OUT", pa.float64()),
+    ]
+)
 DEFAULT_LOOKUP_YEARS = [2024, 2025, 2026]
 
 
@@ -261,7 +279,10 @@ class FlightLookup:
             files = sorted((self.store / f"FL_DATE={day}").glob("*.parquet"))
             missing += not files
             tables += [
-                pq.read_table(f, columns=STORE_COLUMNS, filters=filters) for f in files
+                pq.read_table(f, columns=STORE_COLUMNS, filters=filters).cast(
+                    STORE_SCHEMA
+                )
+                for f in files
             ]
         if not tables:
             return pd.DataFrame(columns=STORE_COLUMNS), missing
@@ -343,8 +364,11 @@ def build_store(raw_dir: Path, out_dir: Path, config: dict) -> dict:
             folder.mkdir(exist_ok=True)
             flights = flights.assign(FL_DATE=f"{day:%Y-%m-%d}")
             flights = flights.sort_values("ORIGIN_AIRPORT_ID", kind="stable")
-            flights.to_parquet(
-                folder / f"part-{path.stem}.parquet", index=False, compression="zstd"
+            table = pa.Table.from_pandas(
+                flights, schema=STORE_SCHEMA, preserve_index=False
+            )
+            pq.write_table(
+                table, folder / f"part-{path.stem}.parquet", compression="zstd"
             )
             dates.append(day)
         logger.info("%s: %d -> %d flights", path.name, len(raw), len(cleaned))
