@@ -90,6 +90,27 @@ def store(tmp_path):
     return make
 
 
+def test_store_files_are_read_without_partition_discovery(store, monkeypatch):
+    """FL_DATE comes from the file, never from the "FL_DATE=<day>" folder name.
+
+    pyarrow 21 (pinned in the API and training images) turns the folder name
+    into a second FL_DATE column and fails to merge it with the file's one, so
+    every read of the store must disable partition discovery.
+    """
+    lookup = store([flight("N1", 10001, 10002, 600), flight("N1", 10002, 10003, 900)])
+    calls = []
+    read_table = lookup_module.pq.read_table
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("partitioning", "hive"))
+        return read_table(*args, **kwargs)
+
+    monkeypatch.setattr(lookup_module.pq, "read_table", spy)
+    lookup.features(pd.DataFrame([flight("N1", 10002, 10003, 900)]))
+
+    assert calls and all(partitioning is None for partitioning in calls)
+
+
 def test_build_store_partitions_by_day_and_cleans_like_training(tmp_path, store):
     rows = [
         flight("N1", 10001, 10002, 600),

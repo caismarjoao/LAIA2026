@@ -341,10 +341,14 @@ class FlightLookup:
         for day, day_filters in sorted(reads, key=lambda read: read[0]):
             files = sorted((self.store / f"FL_DATE={day}").glob("*.parquet"))
             missing += day in days and not files
+            # partitioning=None: FL_DATE comes from the file, not from the folder
+            # name. With partition discovery, pyarrow 21 (the version in the
+            # images) adds a second FL_DATE (dictionary) from "FL_DATE=<day>"
+            # and fails to merge it with the file's string column.
             tables += [
-                pq.read_table(f, columns=STORE_COLUMNS, filters=day_filters).cast(
-                    STORE_SCHEMA
-                )
+                pq.read_table(
+                    f, columns=STORE_COLUMNS, filters=day_filters, partitioning=None
+                ).cast(STORE_SCHEMA)
                 for f in files
             ]
         if not tables:
@@ -581,7 +585,7 @@ def benchmark(store: Path, batch: int, runs: int, seed: int = 0) -> dict:
         # A batch is a few consecutive days, like leaderboard rounds.
         start = int(rng.integers(0, len(days)))
         frames = [
-            pd.read_parquet(f)
+            pd.read_parquet(f, partitioning=None)
             for d in days[start : start + 2]
             for f in d.glob("*.parquet")
         ]
