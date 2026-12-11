@@ -132,7 +132,7 @@ def assert_same_row(got, expected, f, flights):
 
 def test_configuration_is_the_one_trained():
     """The tests run the production parameters, so they check what is trained."""
-    assert LEAD == 60
+    assert LEAD == 30
     assert {"previous_leg", "origin_delays", "origin_departures"} <= set(CONFIG)
 
 

@@ -778,8 +778,9 @@ LOOKUP_INSTANCE = {
 def lookup_store(tmp_path, monkeypatch):
     """A real store, built like on the VM, with the production config."""
     rows = [
-        # N1's previous leg: lands at 10002 at 10:10 (09:30 + 40 min), before the cutoff.
-        raw_flight("N1", 10001, 10002, 800, 930, 40.0, 100),
+        # N1's previous leg: lands at 10002 at 11:10 (10:30 + 40 min), before the
+        # cutoff and inside the 2 h arrivals window.
+        raw_flight("N1", 10001, 10002, 900, 1030, 40.0, 100),
         # Lands at 10002 after the cutoff (12:30 + 5 h): must not be used.
         raw_flight("N2", 10001, 10002, 1100, 1230, 300.0, 200),
         # The predicted flight itself is in the download (#89): never its outcome.
