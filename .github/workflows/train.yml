@@ -18,10 +18,9 @@ on:
       - "docker/Dockerfile.training"
       - ".github/workflows/train.yml"
 
-# actions: write para lançar o cd.yml quando o treino promove um modelo novo
+# Só leitura: o deploy do modelo é feito pelo workflow Deploy Model (#74).
 permissions:
   contents: read
-  actions: write
 
 jobs:
   train:

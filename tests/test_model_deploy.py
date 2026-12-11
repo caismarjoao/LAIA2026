@@ -21,7 +21,9 @@ import pytest
 import yaml
 from mlflow.exceptions import MlflowException
 
+from src.inference.lookup import LOOKUP_FEATURES
 from src.inference.schemas import MODEL_FEATURES
+from tests.test_api import lookup_store  # noqa: F401 (fixture: a real lookup store)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "model_registry.py"
@@ -129,6 +131,43 @@ def test_check_loads_the_version_like_the_api(capsys):
 
     with pytest.raises(ValueError):
         registry.check_version("6", load_model=lambda uri: BrokenModel())
+
+
+class LookupModel(GoodModel):
+    """Trained with the features from other flights (#54, #55), served after #67."""
+
+    feature_names_in_ = np.array([*MODEL_FEATURES, *LOOKUP_FEATURES])
+
+    def predict(self, X):
+        assert list(X.columns) == list(self.feature_names_in_)
+        self.seen = X
+        return np.zeros(len(X), dtype=int)
+
+
+def test_check_computes_the_lookup_features_like_classify(lookup_store):  # noqa: F811
+    model = LookupModel()
+    labels = registry.check_version("7", load_model=lambda uri: model)
+
+    assert labels == ["on_time"] * len(registry.CHECK_INSTANCES)
+    # A date with history in the store (its last date), and the features from
+    # other flights computed by the lookup, as /classify does.
+    assert set(model.seen["FL_DATE"].astype(str)) == {"2024-03-01"}
+    assert (model.seen["PREV_LEG_STATUS"] == 0).all()  # tails not in the store
+    assert (model.seen["ORIGIN_ARR_COUNT"] >= 0).all()
+
+
+def test_check_fails_like_the_api_without_the_lookup_store(monkeypatch):
+    monkeypatch.delenv("LOOKUP_STORE_PATH", raising=False)
+    with pytest.raises(RuntimeError, match="no lookup store"):
+        registry.check_version("7", load_model=lambda uri: LookupModel())
+
+
+def test_check_rejects_a_leaky_model_like_the_api():
+    class LeakyModel(GoodModel):
+        feature_names_in_ = np.array([*MODEL_FEATURES, "ARR_DELAY"])
+
+    with pytest.raises(Exception, match="ARR_DELAY"):
+        registry.check_version("7", load_model=lambda uri: LeakyModel())
 
 
 def test_check_command(monkeypatch, capsys):
@@ -424,6 +463,20 @@ def test_no_champion_fails(vm):
     result = vm.run()
     assert result.returncode == 1
     assert "no champion" in result.stdout
+
+
+def test_check_container_gets_the_lookup_store_like_the_api(vm, tmp_path):
+    vm.set(served=5, champion=6)
+    lookup_dir = tmp_path / "lookup"
+    assert vm.run(LOOKUP_DIR=lookup_dir.as_posix()).returncode == 0
+    assert "LOOKUP_STORE_PATH" not in vm.read("calls.log")  # no folder, no mount
+
+    lookup_dir.mkdir()
+    vm.set(served=5, champion=7)
+    assert vm.run(LOOKUP_DIR=lookup_dir.as_posix()).returncode == 0
+    check = next(c for c in vm.read("calls.log").splitlines() if "check 7" in c)
+    assert "/lookup:/app/lookup:ro" in check
+    assert "LOOKUP_STORE_PATH=/app/lookup/store" in check
 
 
 def test_requires_a_previous_code_deployment(vm):

@@ -228,7 +228,7 @@ No fim, a página do run mostra o resumo: a tabela de comparação (com o baseli
 A API só carrega o `champion` quando arranca, por isso uma promoção só chega ao endpoint depois de um restart. O workflow **Deploy Model** ([`.github/workflows/deploy-model.yml`](.github/workflows/deploy-model.yml), script [`deploy/deploy_model.sh`](deploy/deploy_model.sh)) corre na VM no fim de cada treino na `main` e:
 
 1. Compara o `champion` do Model Registry com a versão que a API mostra em `/health`. Se forem iguais, não faz nada.
-2. **Antes de tocar na API**, carrega o modelo novo num contentor temporário (mesma imagem) e prevê alguns voos. Se falhar, o `champion` volta à versão em produção e a API nem é reiniciada (sem indisponibilidade).
+2. **Antes de tocar na API**, carrega o modelo novo num contentor temporário (mesma imagem) e prevê alguns voos **como o `/classify`**: faz as mesmas verificações de arranque da API (contrato do modelo e lookup store, se o modelo usar features de outros voos) e junta as features do lookup (#67). O contentor monta o mesmo `~/lookup` (ou `$LOOKUP_DIR`) com o mesmo `LOOKUP_STORE_PATH`. Se falhar, o `champion` volta à versão em produção e a API nem é reiniciada (sem indisponibilidade).
 3. Reinicia a API com a mesma imagem e confirma três coisas: fica saudável, `/health` mostra a versão nova e o smoke test passa (`deploy/smoke_test.py`).
 4. **Rollback automático:** se algum destes passos falhar, o alias `champion` volta à versão anterior, a versão nova fica marcada (`deploy_failed`, `deploy_failed_reason`, `rolled_back_to`) e a API é reiniciada com a versão anterior.
 5. Regista cada tentativa:

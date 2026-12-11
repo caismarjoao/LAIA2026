@@ -9,8 +9,10 @@ API code and the MLflow credentials (environment), with the script on stdin:
 Commands (results on stdout, one line, for the shell script):
   served                       version the running API reports on /health, or "none"
   champion                     version with the champion alias, or "none"
-  check VERSION                load that version as the API does and predict a small
-                               batch: catches a broken model BEFORE the API restarts
+  check VERSION                load that version and predict a small batch exactly as
+                               /classify does (contract check, features from other
+                               flights from the lookup store): catches a broken model
+                               BEFORE the API restarts
   promote VERSION              manual promotion (dispatch input, e.g. rollback)
   rollback --to V --failed W   champion back to V; W is tagged deploy_failed
   record VERSION key=value...  deployment tags on the version (deployed_at, image...)
@@ -29,9 +31,12 @@ CHAMPION_ALIAS = "champion"
 HEALTH_URL = "http://127.0.0.1:8080/health"
 
 # Two flights in the evaluator's format (one without TAIL_NUM), as in smoke_test.py.
+# The date is inside the lookup store (2024-2026), so the features from other
+# flights come from real history; with a store open, its last date is used.
+CHECK_DATE = "2025-06-16"
 CHECK_INSTANCES = [
     {
-        "FL_DATE": "2026-01-15",
+        "FL_DATE": CHECK_DATE,
         "OP_UNIQUE_CARRIER": "DL",
         "TAIL_NUM": "N123DL",
         "OP_CARRIER_FL_NUM": 1234,
@@ -41,7 +46,7 @@ CHECK_INSTANCES = [
         "DISTANCE": 606.0,
     },
     {
-        "FL_DATE": "2026-01-15",
+        "FL_DATE": CHECK_DATE,
         "OP_UNIQUE_CARRIER": "UA",
         "OP_CARRIER_FL_NUM": 512,
         "ORIGIN_AIRPORT_ID": 12478,
@@ -82,7 +87,13 @@ def champion_version(client) -> str:
 
 
 def check_version(version: str, load_model=None) -> list[str]:
-    """Labels predicted by `version` for CHECK_INSTANCES (raises if it is broken)."""
+    """Labels predicted by `version` for CHECK_INSTANCES (raises if it is broken).
+
+    Same steps as the API: the startup checks (model contract, lookup store when
+    the model uses features from other flights, src/inference/api.py) and the
+    /classify path (request features + lookup features, then predict). The
+    container gets the same LOOKUP_STORE_PATH and mount as the API.
+    """
     from src.inference.predict import predict_flights
     from src.inference.schemas import FlightInstance
 
@@ -91,11 +102,38 @@ def check_version(version: str, load_model=None) -> list[str]:
 
         load_model = mlflow.sklearn.load_model
     model = load_model(f"models:/{model_name()}/{version}")
-    flights = [FlightInstance(**i).to_model_features() for i in CHECK_INSTANCES]
+    names, lookup = api_startup_checks(model)
+
+    # A date with history in the store; set before the calendar is derived.
+    date = (lookup.describe().get("last_date") if lookup else None) or CHECK_DATE
+    flights = [
+        FlightInstance(**{**i, "FL_DATE": date}).to_model_features()
+        for i in CHECK_INSTANCES
+    ]
+    if lookup is not None:
+        from src.inference.predict import add_lookup_features
+
+        flights = add_lookup_features(lookup, names, flights)
     labels = predict_flights(model, flights)
     if len(labels) != len(flights):
         raise RuntimeError(f"{len(labels)} predictions for {len(flights)} flights")
     return labels
+
+
+def api_startup_checks(model):
+    """(lookup feature names, lookup store or None), as the API starts (#67).
+
+    Raises like the API would: a wrong or leaky model, or a model that needs
+    features from other flights without a usable lookup store.
+    """
+    try:
+        from src.inference.api import _open_lookup
+        from src.inference.contract import assert_model_contract
+    except ImportError:
+        # Deployed image older than #67: its API has no such checks either.
+        return [], None
+    names = assert_model_contract(model)
+    return names, _open_lookup(names)
 
 
 def rollback(client, to_version: str, failed_version: str, reason: str) -> None:

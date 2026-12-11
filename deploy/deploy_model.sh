@@ -40,11 +40,20 @@ COMPOSE=(docker compose -f "$DEPLOY_DIR/compose.yml")
 
 # ---------- helpers ----------
 
-# Model Registry step in a throwaway container of the deployed image.
+# Model Registry step in a throwaway container of the deployed image, with the
+# same lookup store mount and LOOKUP_STORE_PATH as the API (docker-compose.vm.yml),
+# so `check` computes the features from other flights as /classify does (#67).
+LOOKUP_DIR="${LOOKUP_DIR:-${HOME}/lookup}"
+LOOKUP_ARGS=()
+if [[ -d "$LOOKUP_DIR" ]]; then
+    LOOKUP_ARGS=(-v "$LOOKUP_DIR:/app/lookup:ro" -e LOOKUP_STORE_PATH=/app/lookup/store)
+fi
+
 registry() {
     docker run --rm -i --network host \
         -e MLFLOW_TRACKING_URI=http://127.0.0.1:5000 \
         -e MLFLOW_TRACKING_USERNAME -e MLFLOW_TRACKING_PASSWORD \
+        "${LOOKUP_ARGS[@]}" \
         "$IMAGE" python - "$@" < "$SCRIPTS/model_registry.py"
 }
 
