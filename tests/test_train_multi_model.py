@@ -1,4 +1,5 @@
-"""Treino multi-modelo (Issue #59): um run pai, um run nested por modelo, mesmo split."""
+"""Treino multi-modelo (Issues #59 e #65): um run pai, um run nested por modelo com o
+mesmo split, e um run nested de retreino do vencedor, que é o registado."""
 
 import io
 import json
@@ -9,8 +10,8 @@ import pandas as pd
 import pytest
 from mlflow import MlflowClient
 
-from src.models import train_model
-from src.models.model_factory import load_models_config
+from src.models import promote_model, train_model
+from src.models.model_factory import get_model_params, load_models_config
 
 # Treina sempre todos os modelos configurados em configs/models.yaml.
 MODELS = list(load_models_config()["models"])
@@ -48,6 +49,8 @@ def _run_training(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(train_model, "MLFLOW_TRACKING_URI", uri)
     monkeypatch.setattr(train_model, "TRAIN_FRACTION", 1.0)
+    monkeypatch.setattr(train_model, "REFIT_FRACTION", 1.0)
+    monkeypatch.setattr(train_model, "TRAIN_MODELS", [])
     monkeypatch.setattr(train_model, "COMPARE_RANDOM_SPLIT", False)
 
     train_model.main()
@@ -57,8 +60,11 @@ def _run_training(tmp_path, monkeypatch):
     is_child = runs["tags.mlflow.parentRunId"].notna()
     return {
         "dir": tmp_path,
+        "n_rows": n,
         "parent": runs[~is_child],
-        "children": runs[is_child],
+        # Runs de seleção (um por modelo) e o run de retreino do vencedor
+        "children": runs[is_child & (runs["tags.stage"] == "selection")],
+        "refit": runs[is_child & (runs["tags.stage"] == "refit")],
     }
 
 
@@ -67,6 +73,11 @@ def test_one_parent_and_one_nested_run_per_model(trained):
     assert len(parent) == 1
     assert sorted(children["params.model_name"]) == sorted(MODELS)
     assert (children["tags.mlflow.parentRunId"] == parent["run_id"].iloc[0]).all()
+    # Só o run de retreino fica fora dos de seleção
+    assert len(trained["refit"]) == 1
+    assert len(parent) + len(children) + len(trained["refit"]) == len(
+        mlflow.search_runs(experiment_names=[train_model.MLFLOW_EXPERIMENT])
+    )
 
 
 def test_every_model_uses_the_same_split_and_seed(trained):
@@ -190,8 +201,7 @@ def test_logged_model_carries_its_encoders(trained):
     assert {"num", "cat_onehot", "cat_target"} <= fitted
 
 
-def test_best_model_is_registered_and_champion(trained):
-    children = trained["children"]
+def _expected_best(children):
     rows = [
         {
             "run_id": r["run_id"],
@@ -201,20 +211,163 @@ def test_best_model_is_registered_and_champion(trained):
         for _, r in children.iterrows()
     ]
     expected_id = train_model.select_best(rows)["run_id"]
-    best = children.set_index("run_id").loc[expected_id]
+    return children.set_index("run_id").loc[expected_id], expected_id
+
+
+def test_best_model_is_selected(trained):
+    best, expected_id = _expected_best(trained["children"])
     parent = trained["parent"].iloc[0]
     assert parent["tags.best_run_id"] == expected_id
     assert parent["tags.best_model"] == best["params.model_name"]
     assert parent["params.selection_tolerance"] == str(train_model.SELECTION_TOLERANCE)
 
-    champion = MlflowClient().get_model_version_by_alias(
-        train_model.MLFLOW_REGISTERED_MODEL, "champion"
+
+def test_winner_is_refit_on_all_data_with_same_hyperparameters(trained):
+    """Issue #65: retreino do vencedor em treino + teste, sem métricas de teste."""
+    best, expected_id = _expected_best(trained["children"])
+    refit = trained["refit"].iloc[0]
+    parent = trained["parent"].iloc[0]
+
+    assert refit["tags.mlflow.parentRunId"] == parent["run_id"]
+    assert refit["tags.selection_run_id"] == expected_id
+    assert refit["tags.model_name"] == best["params.model_name"]
+    assert parent["tags.refit_run_id"] == refit["run_id"]
+
+    # Mesmos hiperparâmetros (os de configs/models.yaml) do run de seleção
+    params = get_model_params(load_models_config(), best["params.model_name"])
+    for key in params:
+        assert refit[f"params.{key}"] == best[f"params.{key}"], key
+
+    # Todos os dados: treino + teste (o split cobre o dataset inteiro)
+    n_train = int(best["params.n_train_before_sampling"])
+    n_val = int(best["params.n_val"])
+    assert int(refit["params.n_refit"]) == trained["n_rows"] == n_train + n_val
+    assert refit["params.refit_start_date"] == best["params.train_start_date"]
+    assert refit["params.refit_end_date"] == best["params.val_end_date"]
+
+    # Sem dados por ver, não há métricas de teste no run de retreino
+    test_metrics = [
+        c for c in refit.index if c.startswith("metrics.test_") and pd.notna(refit[c])
+    ]
+    assert test_metrics == []
+    assert refit["metrics.train_time_seconds"] > 0
+
+
+def test_registered_version_is_the_refit_model_with_tags(trained):
+    """Issue #65: a versão registada vem do retreino e guarda métricas, dados e commit."""
+    best, expected_id = _expected_best(trained["children"])
+    refit = trained["refit"].iloc[0]
+    client = MlflowClient()
+    name = train_model.MLFLOW_REGISTERED_MODEL
+
+    versions = client.search_model_versions(f"name = '{name}'")
+    assert len(versions) == 1
+    version = versions[0]
+    assert version.run_id == refit["run_id"]
+
+    tags = version.tags
+    assert tags["selection_run_id"] == expected_id
+    assert tags["refit_run_id"] == refit["run_id"]
+    assert tags["parent_run_id"] == trained["parent"]["run_id"].iloc[0]
+    assert tags["model_name"] == best["params.model_name"]
+    assert float(tags["test_f1_macro"]) == pytest.approx(best["metrics.test_f1_macro"])
+    assert float(tags["test_accuracy"]) == pytest.approx(best["metrics.test_accuracy"])
+    assert tags["git_commit"] == refit["tags.git_commit"]
+    assert tags["data_version"] == refit["tags.data_version"]
+    assert tags["refit_n_rows"] == str(trained["n_rows"])
+    assert tags["refit_date_range"] == (
+        f"{refit['params.refit_start_date']}..{refit['params.refit_end_date']}"
     )
-    assert champion.run_id == expected_id
+
+    # Primeira versão: fica staging e, sem champion anterior, também champion
+    for alias in ("staging", "champion"):
+        assert client.get_model_version_by_alias(name, alias).version == version.version
 
     summary = json.loads((trained["dir"] / "outputs" / "metrics.json").read_text())
     assert summary["best_model"] == best["params.model_name"]
+    assert summary["selection_run_id"] == expected_id
+    assert summary["refit_run_id"] == refit["run_id"]
+    assert summary["is_champion"] is True
     assert set(summary["models"]) == set(MODELS)
+
+
+def test_refit_model_carries_its_encoders(trained):
+    """O modelo registado (retreinado) também leva o preprocessor ajustado."""
+    pipeline = mlflow.sklearn.load_model(
+        f"models:/{train_model.MLFLOW_REGISTERED_MODEL}@champion"
+    )
+    fitted = {name for name, _, _ in pipeline.named_steps["preprocessor"].transformers_}
+    assert {"num", "cat_onehot", "cat_target"} <= fitted
+
+
+# --- TRAIN_MODELS ------------------------------------------------------------
+
+
+def test_resolve_model_names_empty_means_all():
+    config = load_models_config()
+    assert train_model.resolve_model_names(config, []) == MODELS
+
+
+def test_resolve_model_names_keeps_only_requested():
+    config = load_models_config()
+    assert train_model.resolve_model_names(config, ["hist_gradient_boosting"]) == [
+        "hist_gradient_boosting"
+    ]
+
+
+def test_resolve_model_names_rejects_unknown():
+    with pytest.raises(ValueError, match="TRAIN_MODELS"):
+        train_model.resolve_model_names(load_models_config(), ["xgboost"])
+
+
+# --- champion_score / staging -----------------------------------------------
+
+
+class _FakeVersion:
+    def __init__(self, run_id, tags):
+        self.run_id, self.tags, self.version = run_id, tags, "1"
+
+
+class _FakeClient:
+    """Só o necessário para champion_score: uma versão champion e o seu run."""
+
+    def __init__(self, version_tags, run_metrics):
+        self._version = _FakeVersion("run-1", version_tags)
+        self._run_metrics = run_metrics
+        self.aliases = {}
+
+    def get_model_version_by_alias(self, name, alias):
+        return self._version
+
+    def get_run(self, run_id):
+        class _Run:
+            pass
+
+        run = _Run()
+        run.data = _Run()
+        run.data.metrics = self._run_metrics
+        return run
+
+    def set_registered_model_alias(self, name, alias, version):
+        self.aliases[alias] = version
+
+
+def test_champion_score_reads_version_tag_first():
+    client = _FakeClient({"test_f1_macro": "0.385"}, {})
+    assert promote_model.champion_score("m", "test_f1_macro", client) == 0.385
+
+
+def test_champion_score_falls_back_to_run_metric_for_old_versions():
+    client = _FakeClient({}, {"test_f1_macro": 0.39})
+    assert promote_model.champion_score("m", "test_f1_macro", client) == 0.39
+
+
+def test_worse_version_becomes_staging_but_not_champion():
+    client = _FakeClient({"test_f1_macro": "0.385"}, {})
+    promote_model.set_staging("m", "2", client)
+    promoted = promote_model.promote_if_better("m", "2", 0.380, "test_f1_macro", client)
+    assert promoted is False
+    assert client.aliases == {"staging": "2"}
 
 
 def _row(run_id, f1, size):
