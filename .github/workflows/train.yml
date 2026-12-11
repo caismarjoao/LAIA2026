@@ -2,6 +2,10 @@ name: Train
 
 on:
   workflow_dispatch:
+  # Retreino pedido por API (continuous training, ex.: alerta de drift):
+  #   POST /repos/<owner>/<repo>/dispatches  {"event_type": "retrain"}
+  repository_dispatch:
+    types: [retrain]
   push:
     branches: [main]
     paths:
@@ -9,6 +13,11 @@ on:
       - "requirements-*.txt"
       - "docker/Dockerfile.training"
       - ".github/workflows/train.yml"
+
+# actions: write para lançar o cd.yml quando o treino promove um modelo novo
+permissions:
+  contents: read
+  actions: write
 
 jobs:
   train:
@@ -37,13 +46,14 @@ jobs:
             -v /home/admin/data:/app/data \
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
 
+      # Fluxo completo: os 3 modelos de configs/models.yaml comparados com
+      # TRAIN_FRACTION e o vencedor retreinado com 100% dos dados (treino + teste).
+      # MODO RÁPIDO (só o HGB e retreino com 10%, para treinos curtos): descomentar
+      # as três linhas seguintes.
       - name: Treino
-        env:
-          # MODO RÁPIDO (enquanto se fecham issues): só o HGB e retreino com 10%.
-          # Apagar estas duas linhas para voltar ao fluxo completo: os 3 modelos
-          # comparados com TRAIN_FRACTION e o vencedor retreinado com 100% dos dados.
-          TRAIN_MODELS: hist_gradient_boosting
-          REFIT_FRACTION: "0.1"
+        # env:
+        #   TRAIN_MODELS: hist_gradient_boosting
+        #   REFIT_FRACTION: "0.1"
         run: |
           mkdir -p outputs
           # "-e VAR" sem valor só passa a variável se estiver definida acima;
@@ -55,7 +65,7 @@ jobs:
             -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
-            -e TRAIN_FRACTION=0.1 \
+            -e TRAIN_FRACTION=0.5 \
             -e TRAIN_MODELS \
             -e REFIT_FRACTION \
             flight-train:${{ github.sha }} python -m src.models.train_model
@@ -66,7 +76,56 @@ jobs:
           name: training-outputs-${{ github.sha }}
           path: outputs/
           if-no-files-found: warn
-    
+
+      # Tabela de comparação, modelo registado e decisão do quality gate na
+      # página do run (escritos pelo train_model em outputs/summary.md).
+      - name: Resumo do treino
+        if: always()
+        run: |
+          if [ -f outputs/summary.md ]; then
+            cat outputs/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Treino sem resumo: falhou antes do fim (ver o passo Treino)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # A API só carrega o champion quando arranca: se o gate promoveu uma versão
+      # nova, volta a fazer o deploy da imagem que já está em produção (mesmo
+      # código), para a API reiniciar com o modelo novo e passar pelo health
+      # check e pelo smoke test do cd.yml. Só na main, que é o que o CD aceita.
+      - name: Lançar deploy se o modelo foi promovido
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_IMAGE_FILE: /home/admin/flight-delay-inference/current-image.txt
+        run: |
+          set -euo pipefail
+          read -r promoted commit < <(python3 -c "
+          import json
+          m = json.load(open('outputs/metrics.json'))
+          print(str(m['is_champion']).lower(), m.get('git_commit', ''))
+          " | tr -d '\r')
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "outputs/metrics.json não é deste treino ($commit); deploy não lançado"
+            exit 0
+          fi
+          if [ "$promoted" != "true" ]; then
+            echo "Modelo não promovido: a API continua com o champion atual"
+            echo "- Deploy não lançado: o modelo não foi promovido" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ ! -s "$CURRENT_IMAGE_FILE" ]; then
+            echo "::warning::Sem $CURRENT_IMAGE_FILE: faz o deploy à mão para a API carregar o novo champion"
+            exit 0
+          fi
+          IMAGE_REF=$(head -n1 "$CURRENT_IMAGE_FILE")
+          echo "Modelo promovido: a lançar o cd.yml com $IMAGE_REF"
+          curl --fail --silent --show-error -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/cd.yml/dispatches" \
+            -d "{\"ref\": \"main\", \"inputs\": {\"image_ref\": \"$IMAGE_REF\"}}"
+          echo "- Deploy lançado (cd.yml) com \`$IMAGE_REF\` para a API carregar o novo champion" >> "$GITHUB_STEP_SUMMARY"
+
       # O runner da VM corre um job de cada vez, por isso nenhum build ou deploy
       # está a meio quando isto corre. Imagens em uso (API, Prometheus, Grafana)
       # nunca são apagadas; as de inferência antigas continuam no GHCR.

@@ -546,6 +546,78 @@ def run_promotion_gate(model_version, best_row, candidate_pred, X_test, y_test):
     return decision
 
 
+def _fmt(value, digits=4) -> str:
+    """Número para a tabela markdown; vazio para NaN (ex.: tamanho do baseline)."""
+    if value is None or (isinstance(value, float) and value != value):
+        return ""
+    return f"{value:.{digits}f}" if isinstance(value, float) else str(value)
+
+
+def training_summary_markdown(
+    table: pd.DataFrame,
+    datas_split: dict,
+    lineage_tags: dict,
+    model_version,
+    refit_params: dict,
+    decision: dict,
+) -> str:
+    """Resumo do treino em markdown, para o GITHUB_STEP_SUMMARY do workflow (#73)."""
+    status = "PROMOVIDO a champion" if decision["promote"] else "REJEITADO"
+    columns = [
+        ("model", "Modelo", 0),
+        ("selected", "Escolhido", 0),
+        (SELECTION_METRIC, "macro-F1", 4),
+        ("test_accuracy", "Accuracy", 4),
+        ("test_balanced_accuracy", "Bal. accuracy", 4),
+        ("train_time_seconds", "Treino (s)", 1),
+        ("model_size_mb", "Tamanho (MB)", 1),
+    ]
+    lines = [
+        "## Treino multi-modelo",
+        "",
+        f"- Commit `{lineage_tags['git_commit'][:12]}` · dados `{lineage_tags['data_version']}`",
+        f"- Split {datas_split['split_strategy']}: treino {datas_split['train_start_date']} a "
+        f"{datas_split['train_end_date']} (amostra {TRAIN_FRACTION:.0%}), teste "
+        f"{datas_split['val_start_date']} a {datas_split['val_end_date']}",
+        "",
+        "### Comparação no teste",
+        "",
+        "| " + " | ".join(header for _, header, _ in columns) + " |",
+        "|" + "|".join("---" for _ in columns) + "|",
+    ]
+    for _, row in table.iterrows():
+        cells = []
+        for key, _, digits in columns:
+            value = row.get(key)
+            if key == "selected":
+                cells.append("✅" if bool(value) else "")
+            elif digits:
+                cells.append(_fmt(None if pd.isna(value) else float(value), digits))
+            else:
+                cells.append(str(value))
+        lines.append("| " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        "### Modelo registado",
+        "",
+        f"- `{MLFLOW_REGISTERED_MODEL}` versão **{model_version.version}** (alias `staging`)",
+        f"- Retreinado com {refit_params['n_refit']} voos "
+        f"({refit_params['refit_start_date']} a {refit_params['refit_end_date']}, "
+        f"amostra {REFIT_FRACTION:.0%})",
+        "",
+        f"### Quality gate: {status}",
+        "",
+        f"- Método: `{decision['method']}`"
+        + (
+            f" · contra a versão {decision['champion_version']}"
+            if decision.get("champion_version")
+            else ""
+        ),
+    ]
+    lines += [f"- {reason}" for reason in decision["reasons"]]
+    return "\n".join(lines) + "\n"
+
+
 def comparison_table(rows: list[dict]) -> pd.DataFrame:
     table = pd.DataFrame(rows).sort_values(SELECTION_METRIC, ascending=False)
     first = [c for c in COMPARISON_COLUMNS if c in table.columns]
@@ -789,6 +861,7 @@ def main():
                     "model_version": model_version.version,
                     "test_macro_f1": best_row[SELECTION_METRIC],
                     "baseline_test_macro_f1": baseline_row[SELECTION_METRIC],
+                    "git_commit": lineage["tags"]["git_commit"],
                     "is_champion": is_champion,
                     "promotion_method": decision["method"],
                     "promotion_reasons": decision["reasons"],
@@ -803,6 +876,18 @@ def main():
                 f,
                 indent=2,
             )
+        summary_path = project_root / "outputs" / "summary.md"
+        summary_path.write_text(
+            training_summary_markdown(
+                table,
+                datas_split,
+                lineage["tags"],
+                model_version,
+                refit_params,
+                decision,
+            ),
+            encoding="utf-8",
+        )
     print("Sucesso! Treino multi-modelo concluído.")
 
 

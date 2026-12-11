@@ -200,6 +200,19 @@ A decisão fica registada no run pai (`promotion/decision.json` com as regras, a
 | `train_fraction`, `refit_fraction` | Amostras usadas na seleção e no retreino |
 | `refit_n_rows`, `refit_date_range` | Número de voos e intervalo de datas do retreino |
 
+**Workflow Train** (`.github/workflows/train.yml`, no runner da VM). Corre o pré-processamento e o `train_model` (seleção, retreino, registo e quality gate) quando:
+
+- há um push para a `main` que mexe em `src/`, `requirements-*.txt`, `docker/Dockerfile.training` ou no próprio workflow;
+- alguém o lança à mão (**Actions → Train → Run workflow**);
+- chega um pedido `repository_dispatch` do tipo `retrain` (para retreino automático, por exemplo depois de um alerta de drift):
+
+  ```bash
+  curl -X POST -H "Authorization: Bearer <token>" -H "Accept: application/vnd.github+json" \
+      https://api.github.com/repos/<owner>/<repo>/dispatches -d '{"event_type": "retrain"}'
+  ```
+
+No fim, a página do run mostra o resumo: a tabela de comparação (com o baseline), a versão registada e a decisão do gate com os motivos. **Se o gate promoveu a versão nova**, o workflow lança o `cd.yml` com a imagem que já está em produção (`~/flight-delay-inference/current-image.txt`): o código da API não muda, mas a API só carrega o `champion` quando arranca, por isso o deploy reinicia-a com o modelo novo e passa pelo health check e pelo smoke test. Se o gate rejeitou, a API fica como está.
+
 **Rollback:** para voltar a servir uma versão anterior, passa-lhe o alias `champion` (o champion atual fica arquivado e a versão escolhida é desarquivada) e reinicia a API:
 
 ```bash
@@ -214,7 +227,7 @@ python -m src.models.promote_model <versao>
 | `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
 | `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
 
-> **Modo rápido:** neste momento o `.github/workflows/train.yml` define `TRAIN_MODELS=hist_gradient_boosting` e `REFIT_FRACTION=0.1`, para os treinos automáticos serem curtos. Para voltar ao fluxo completo (os 3 modelos e o retreino com 100%), basta apagar essas duas linhas do bloco `env` do passo **Treino**.
+> **Modo rápido:** o `.github/workflows/train.yml` corre o fluxo completo (os 3 modelos comparados com `TRAIN_FRACTION=0.5` e o vencedor retreinado com 100% dos dados). Para treinos curtos (só o HGB e retreino com 10%), descomenta o bloco `env` (`TRAIN_MODELS` e `REFIT_FRACTION`) do passo **Treino**.
 
 ## 6. Consultar o registo de pedidos e predições
 

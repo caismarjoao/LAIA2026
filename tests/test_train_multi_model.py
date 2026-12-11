@@ -629,3 +629,22 @@ def test_decide_blocks_degraded_important_subgroup_but_ignores_small_ones():
     assert not blocked["promote"]
     assert blocked["n_subgroups_degraded"] == 1
     assert "carrier=AA" in blocked["reasons"][1]
+
+
+# --- Resumo para o GITHUB_STEP_SUMMARY (Issue #73) ----------------------------
+
+
+def test_training_writes_markdown_summary_for_the_workflow(trained):
+    summary = (trained["dir"] / "outputs" / "summary.md").read_text(encoding="utf-8")
+    metrics = json.loads((trained["dir"] / "outputs" / "metrics.json").read_text())
+
+    assert summary.startswith("## Treino multi-modelo")
+    # Uma linha da tabela por modelo e pelo baseline; só o escolhido tem ✅
+    for model in MODELS + [train_model.BASELINE_NAME]:
+        assert f"| {model} |" in summary
+    assert summary.count("✅") == 1
+    assert f"| {metrics['best_model']} | ✅ |" in summary
+    assert f"versão **{metrics['model_version']}**" in summary
+    assert "### Quality gate: PROMOVIDO a champion" in summary  # 1.ª versão
+    # O workflow só lança o deploy se o metrics.json for deste commit
+    assert metrics["git_commit"] == trained["refit"]["tags.git_commit"].iloc[0]
