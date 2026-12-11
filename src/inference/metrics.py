@@ -19,7 +19,7 @@ Model:
 
 Label values are kept to small, fixed sets so the number of time series stays
 bounded: `endpoint` is the route template (unknown paths become "unmatched")
-and `mode` is "live", "sandbox" or "unknown".
+and `mode` is "live", "sandbox", "smoke" (post-deploy smoke test) or "unknown".
 
 The API runs as a single uvicorn process, so the default registry is enough
 (no prometheus_client multiprocess mode). It also exports the process_* metrics
@@ -35,7 +35,8 @@ from prometheus_client import (
     generate_latest,
 )
 
-_KNOWN_MODES = {"live", "sandbox"}
+# "smoke": the post-deploy smoke test (deploy/smoke_test.py, #76).
+_KNOWN_MODES = {"live", "sandbox", "smoke"}
 
 # Latency of a CPU-bound sklearn batch: a few ms for 1 flight, seconds for 10k.
 _LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30)

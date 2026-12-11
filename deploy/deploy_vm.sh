@@ -176,6 +176,20 @@ for attempt in $(seq 1 90); do
             http://127.0.0.1:8080/health \
             > /dev/null; then
 
+            # Smoke test (#76): a real /classify request to the new container.
+            # Runs before the image is recorded, so an image that fails it never
+            # becomes current-image.txt. The script is sent from this checkout,
+            # so a rollback to an older image is checked too.
+            echo "Running smoke test..."
+            DIGEST="${IMAGE_REF##*:}"
+            if ! docker exec -i "$CONTAINER_ID" python - \
+                --request-id "smoke-${DIGEST:0:12}" \
+                < deploy/smoke_test.py; then
+                echo "ERROR: smoke test failed; the image was not recorded"
+                "${COMPOSE[@]}" logs --tail=80 inference
+                exit 1
+            fi
+
             # Save successful deployment reference
             if [[ -f "$DEPLOY_DIR/current-image.txt" ]]; then
                 cp "$DEPLOY_DIR/current-image.txt" \
