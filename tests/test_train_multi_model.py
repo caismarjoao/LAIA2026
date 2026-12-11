@@ -797,3 +797,19 @@ def test_experiment_name_follows_the_feature_set(monkeypatch):
     )
     monkeypatch.setattr(train_model, "MLFLOW_EXPERIMENT", "outro")
     assert train_model.experiment_name(["previous_leg"]) == "outro"
+
+
+def test_iso_dates_match_the_per_flight_conversion():
+    """As datas partilhadas por dia dão o mesmo texto que converter voo a voo."""
+    raw = pd.Series(
+        ["1/2/2022 12:00:00 AM", "12/31/2023 12:00:00 AM", None, "1/2/2022 12:00:00 AM"]
+    )
+    expected = pd.to_datetime(raw).dt.strftime("%Y-%m-%d")
+    got = pd.Series(train_model.iso_dates(raw))
+    assert got.tolist()[:2] == expected.tolist()[:2] == ["2022-01-02", "2023-12-31"]
+    assert pd.isna(got[2]) and got[3] == "2022-01-02"
+
+    parts = pd.DataFrame({"YEAR": [2022, 2023], "MONTH": [1, 12], "DAY": [2, 31]})
+    assert train_model.iso_dates(
+        parts["YEAR"] * 10000 + parts["MONTH"] * 100 + parts["DAY"], format="%Y%m%d"
+    ).tolist() == ["2022-01-02", "2023-12-31"]
