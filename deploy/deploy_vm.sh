@@ -239,8 +239,19 @@ for attempt in $(seq 1 90); do
             printf '%s\n' "$IMAGE_REF" \
                 > "$DEPLOY_DIR/current-image.txt"
 
+            # Model version now served (#74): same record as deploy_model.sh.
+            MODEL_VERSION=$(
+                docker exec -i "$CONTAINER_ID" python - served \
+                    < deploy/model_registry.py || echo none
+            )
+            printf '%s\n' "$MODEL_VERSION" > "$DEPLOY_DIR/current-model.txt"
+            printf '{"at": "%s", "status": "image_deployed", "served_version": "%s", "image": "%s"}\n' \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MODEL_VERSION" "$IMAGE_REF" \
+                >> "$DEPLOY_DIR/model-deployments.jsonl"
+
             echo "OK - Inference deployed successfully"
             echo "Image: $IMAGE_REF"
+            echo "Model version: $MODEL_VERSION"
 
             deploy_monitoring || echo "WARNING: monitoring deployment failed"
             cleanup_images
