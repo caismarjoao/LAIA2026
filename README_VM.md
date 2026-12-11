@@ -1,6 +1,6 @@
 # Guia da VM e do MLflow
 
-Como entrar na VM, confirmar que o MLflow está a correr, treinar o modelo e ver os resultados no Dashboard.
+Como entrar na VM, confirmar que o MLflow está a correr, treinar o modelo, ver os resultados no Dashboard e abrir a monitorização (Prometheus e Grafana).
 
 | | |
 |---|---|
@@ -233,6 +233,64 @@ import pandas as pd
 df = pd.read_sql("SELECT * FROM predictions", sqlite3.connect("predictions_export.db"))
 ```
 
+## 7. Monitorização: Prometheus e Grafana
+
+O Prometheus recolhe a cada 15 segundos as métricas da API (`/metrics`), e o Grafana mostra-as em dashboards. Os dois correm em Docker na VM, ao lado da API, e são instalados pelo mesmo deploy automático.
+
+| | |
+|---|---|
+| **Grafana** | <http://10.17.0.220:3000>, utilizador `admin`, password no secret `GRAFANA_ADMIN_PASSWORD` |
+| **Dashboard de sistema** | pasta **Flight Delay** → **Flight Delay API - System** (é também a página inicial) |
+| **Prometheus** | só dentro da VM, em `127.0.0.1:9090` (não tem login, por isso não fica exposto) |
+| **Configuração** | [`deploy/monitoring/`](deploy/monitoring/): scrape, datasource e dashboards em JSON |
+| **Volumes Docker** | `flight-delay-inference_prometheus_data` (90 dias ou 5 GB de histórico) e `flight-delay-inference_grafana_data` (utilizadores e definições) |
+
+### 7.1. Primeira instalação: criar o secret
+
+Antes do primeiro deploy com monitorização, cria o secret com a password do Grafana: no GitHub, **Settings** → **Secrets and variables** → **Actions** → **New repository secret**, com o nome `GRAFANA_ADMIN_PASSWORD`.
+
+Enquanto o secret não existir, o deploy instala só a API e mostra o aviso `GRAFANA_ADMIN_PASSWORD secret is not set; monitoring not deployed`.
+
+A password só é aplicada quando o volume do Grafana é criado, no primeiro arranque. Para a mudar mais tarde, usa o Grafana (**Profile** → **Change password**) ou, dentro da VM:
+
+```bash
+docker exec flight-delay-grafana grafana cli admin reset-admin-password '<nova password>'
+```
+
+### 7.2. Abrir o Grafana
+
+Com a VPN ligada, abre <http://10.17.0.220:3000>.
+
+Se a página não abrir (porto bloqueado na rede do DEI), usa um túnel SSH. No teu computador:
+
+```bash
+ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 admin@10.17.0.220
+```
+
+Enquanto essa sessão estiver aberta, o Grafana fica em <http://localhost:3000> e o Prometheus em <http://localhost:9090>. Em **Status** → **Targets** do Prometheus, o job `inference` deve estar **UP**.
+
+### 7.3. Alterar um dashboard
+
+Os dashboards vêm dos ficheiros JSON do repositório: as alterações feitas no Grafana **não são guardadas**. Para mudar um dashboard:
+
+1. Edita-o no Grafana até ficar como queres.
+2. Exporta o JSON: **Share** → **Export** → **Save to file**.
+3. Substitui o ficheiro em `deploy/monitoring/grafana/dashboards/` e faz push.
+
+O deploy recria o Prometheus e o Grafana só quando algum ficheiro de `deploy/monitoring/` muda. Os volumes são mantidos, por isso o histórico das métricas não se perde.
+
+### 7.4. Ver o estado dentro da VM
+
+```bash
+docker ps --filter name=flight-delay
+curl -s http://127.0.0.1:9090/-/ready
+curl -s http://127.0.0.1:3000/api/health
+docker logs --tail 50 flight-delay-prometheus
+docker logs --tail 50 flight-delay-grafana
+```
+
+Tal como o volume das predições, **nunca corras `docker compose down -v` nem `docker volume rm`** nestes volumes.
+
 ## Problemas comuns
 
 | O que acontece | Causa provável | O que fazer |
@@ -242,3 +300,5 @@ df = pd.read_sql("SELECT * FROM predictions", sqlite3.connect("predictions_expor
 | Erro `401` ou de autenticação no treino | Credenciais erradas no `.env` | Confirma o `MLFLOW_TRACKING_USERNAME` e o `MLFLOW_TRACKING_PASSWORD` |
 | `ModuleNotFoundError: No module named 'src'` | Corrido da pasta errada ou sem `-m` | Corre `python -m src.models.train` na raiz do repositório |
 | `FileNotFoundError` em `bts.parquet` | Faltam os dados processados | Segue o [passo 4.3](#43-confirmar-que-tens-os-dados) |
+| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 7.1](#71-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 7.2](#72-abrir-o-grafana) |
+| Painéis do Grafana sem dados | O Prometheus não consegue ler a API | Em **Status** → **Targets** do Prometheus, o job `inference` tem de estar **UP**; confirma `curl http://127.0.0.1:8080/metrics` na VM |
