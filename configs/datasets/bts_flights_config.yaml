@@ -99,6 +99,11 @@ previous_leg:
 origin_delays:
   window_hours: 2
 
+# Issue #54 (departures): other departures from the origin airport that took off
+# (DEP_DELAY + TAXI_OUT known) in the last window_hours.
+origin_departures:
+  window_hours: 2
+
 filters:
   include:
     CANCELLED:

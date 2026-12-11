@@ -11,7 +11,10 @@ from src.data.merge_raw_csv import merge_csv_bts_flight
 from src.data.validate_data import validate_data
 from src.data.clean_data import clean_data
 from src.data.feature_engineering import feature_engineering
-from src.data.origin_delay_features import add_origin_delay_features
+from src.data.origin_delay_features import (
+    add_origin_delay_features,
+    add_origin_departure_features,
+)
 from src.data.previous_leg_features import add_previous_leg_features
 
 PathLike = Union[str, Path]
@@ -62,6 +65,7 @@ def preprocess_data(
     for section, add_features in (
         ("previous_leg", add_previous_leg_features),
         ("origin_delays", add_origin_delay_features),
+        ("origin_departures", add_origin_departure_features),
     ):
         if config.get(section) is not None:
             if lead_minutes is None:
