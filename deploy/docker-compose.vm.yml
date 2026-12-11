@@ -29,10 +29,15 @@ services:
       PREDICTION_LOG_PATH: /app/logs/predictions.db
       PREDICTION_LOG_RETENTION_DAYS: "180"
 
+      # Previous-flight lookup store (#61); ignored while the folder is empty.
+      LOOKUP_STORE_PATH: /app/lookup
+
     # Named volume: survives --force-recreate on every deploy.
     # Only "docker compose down -v" or "docker volume rm" delete it.
     volumes:
       - prediction_logs:/app/logs
+      # Lookup store built with `python -m src.inference.lookup build`, read-only.
+      - ${LOOKUP_STORE_DIR:-${HOME}/lookup-store}:/app/lookup:ro
 
     healthcheck:
       test:

@@ -1,0 +1,235 @@
+"""Previous-flight lookup service (src/inference/lookup.py). No Docker needed."""
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.data.load_data import load_config
+from src.data.origin_delay_features import (
+    add_origin_delay_features,
+    add_origin_departure_features,
+)
+from src.data.previous_leg_features import add_previous_leg_features
+from src.inference import lookup as lookup_module
+from src.inference.lookup import FlightLookup, build_fallback, build_store
+
+CONFIG = dict(load_config(lookup_module.DEFAULT_CONFIG))
+CONFIG["lookup"] = {"years": [2024], "history": "same_day"}
+START = pd.Timestamp("2024-03-01")
+AIRPORTS = [10001, 10002, 10003, 10004, 10005]
+
+
+def hhmm(minutes):
+    return int((minutes // 60) % 24 * 100 + minutes % 60)
+
+
+def flight(tail, origin, dest, dep_min, elapsed=90, arr_delay=0.0, **extra):
+    """One BTS-style row; dep_min = scheduled departure in minutes since START."""
+    dep = START + pd.Timedelta(minutes=dep_min)
+    return {
+        "FL_DATE": f"{dep:%Y-%m-%d}",
+        "OP_UNIQUE_CARRIER": "AA",
+        "OP_CARRIER_FL_NUM": 1000 + int(dep_min) % 9000,
+        "TAIL_NUM": tail,
+        "ORIGIN_AIRPORT_ID": origin,
+        "DEST_AIRPORT_ID": dest,
+        "CRS_DEP_TIME": hhmm(dep_min),
+        "CRS_ARR_TIME": hhmm(dep_min + elapsed),
+        "CRS_ELAPSED_TIME": elapsed,
+        "ARR_DELAY": arr_delay,
+        "DEP_DELAY": arr_delay / 2,
+        "TAXI_OUT": 15.0,
+        "ARR_DELAY_NEW": max(arr_delay, 0.0),
+        "DISTANCE": 500.0,
+        "CANCELLED": 0,
+        "DIVERTED": 0,
+        **extra,
+    }
+
+
+def synthetic_day_rows(seed=0, days=4, tails=30):
+    """Aircraft chains over several days: each leg departs where the last one landed."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for t in range(tails):
+        where = int(rng.choice(AIRPORTS))
+        clock = float(rng.integers(0, 120))
+        while clock < days * 1440 - 200:
+            dest = int(rng.choice([a for a in AIRPORTS if a != where]))
+            elapsed = int(rng.integers(60, 240))
+            rows.append(
+                flight(
+                    f"N{t}", where, dest, int(clock), elapsed, float(rng.normal(8, 30))
+                )
+            )
+            clock += elapsed + rng.integers(40, 180)
+            where = dest
+    return pd.DataFrame(rows)
+
+
+def write_raw(raw_dir, rows):
+    year_dir = raw_dir / "2024"
+    year_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(year_dir / "2024_03.csv", index=False)
+
+
+@pytest.fixture
+def store(tmp_path):
+    def make(rows, config=None):
+        write_raw(tmp_path / "raw", rows)
+        build_store(tmp_path / "raw", tmp_path / "store", config or CONFIG)
+        return FlightLookup.open(tmp_path / "store")
+
+    return make
+
+
+def test_build_store_partitions_by_day_and_cleans_like_training(tmp_path, store):
+    rows = [
+        flight("N1", 10001, 10002, 600),
+        flight("N2", 10001, 10002, 700, CANCELLED=1),
+        flight("N3", 10001, 10002, 1500, ARR_DELAY_NEW=None),  # dropped by clean_data
+        flight("N4", 10001, 10002, 1500),
+    ]
+    lookup = store(rows)
+
+    days = sorted(p.name for p in (tmp_path / "store").glob("FL_DATE=*"))
+    assert days == ["FL_DATE=2024-03-01", "FL_DATE=2024-03-02"]
+    manifest = json.loads((tmp_path / "store" / "manifest.json").read_text())
+    assert manifest["rows_raw"] == 4 and manifest["rows"] == 2
+    assert manifest["lead_minutes"] == CONFIG["prediction"]["lead_minutes"]
+    assert lookup.params == manifest["params"]
+
+
+def test_same_features_as_training_for_a_whole_day(store):
+    """The lookup applies the training functions: no training/serving skew."""
+    data = synthetic_day_rows()
+    lookup = store(data)
+    lead = CONFIG["prediction"]["lead_minutes"]
+    # One flight per aircraft, all on the same day, as a batch to predict.
+    batch = data[data["FL_DATE"] == "2024-03-03"].drop_duplicates("TAIL_NUM")
+    # Training view of the same situation: the batch flights have no outcomes.
+    unknown = data.copy()
+    unknown.loc[batch.index, ["ARR_DELAY", "DEP_DELAY", "TAXI_OUT"]] = np.nan
+    expected = add_previous_leg_features(
+        unknown, lead_minutes=lead, **CONFIG["previous_leg"]
+    )
+    expected = add_origin_delay_features(
+        expected, lead_minutes=lead, **CONFIG["origin_delays"]
+    )
+    expected = add_origin_departure_features(
+        expected, lead_minutes=lead, **CONFIG["origin_departures"]
+    ).loc[batch.index]
+
+    result = lookup.features(batch.drop(columns=["ARR_DELAY", "DEP_DELAY", "TAXI_OUT"]))
+
+    assert len(result) == len(batch) > 10
+    assert list(result.columns) == lookup.feature_names
+    for name in lookup.feature_names:
+        np.testing.assert_allclose(
+            result[name].to_numpy(float), expected[name].to_numpy(float), err_msg=name
+        )
+
+
+def test_flight_never_uses_its_own_outcome(store):
+    """A flight that left early (inside its own window) must not count itself."""
+    rows = [
+        flight("N1", 10001, 10002, 600, arr_delay=-180.0),  # took off 08:45
+        flight("N2", 10001, 10003, 450, arr_delay=100.0),  # DEP_DELAY 50, off 08:35
+    ]
+    lookup = store(rows)
+
+    result = lookup.features(pd.DataFrame([rows[0]]))
+
+    assert result["ORIGIN_DEP_COUNT"].iloc[0] == 1
+    assert result["ORIGIN_DEP_DELAY_MEAN"].iloc[0] == 50.0  # N2 only, not N1's -90
+
+
+def test_previous_days_policy_ignores_same_day_outcomes(store, tmp_path):
+    wide = {**CONFIG, "origin_delays": {"window_hours": 3}}  # [23:00, 02:00)
+    rows = [
+        flight("N1", 10002, 10001, 1320, elapsed=120),  # dated day 1, lands 00:00 day 2
+        flight("N9", 10002, 10001, 1485, elapsed=30),  # dated day 2, lands 01:15
+        flight("N2", 10001, 10003, 1440 + 180),  # 03:00 on day 2, cutoff 02:00
+    ]
+    lookup = store(rows, wide)
+    query = pd.DataFrame([rows[2]])
+    strict = FlightLookup.open(tmp_path / "store", history="previous_days")
+
+    assert lookup.features(query)["ORIGIN_ARR_COUNT"].iloc[0] == 2
+    assert strict.features(query)["ORIGIN_ARR_COUNT"].iloc[0] == 1  # day 1 only
+
+
+def test_no_data_falls_back_without_failing(store, tmp_path):
+    store(synthetic_day_rows(days=2))
+    (tmp_path / "store" / "fallback.json").write_text(
+        json.dumps({"PREV_ARR_DELAY": 9.5, "ORIGIN_ARR_DELAY_MEAN": 7.0})
+    )
+    lookup = FlightLookup.open(tmp_path / "store")
+    known = synthetic_day_rows(days=2).iloc[0]
+    queries = pd.DataFrame(
+        [
+            {**known, "FL_DATE": "2030-01-01"},  # date outside the download
+            {**known, "TAIL_NUM": "UNKNOWN", "ORIGIN_AIRPORT_ID": 99999},
+            {"FL_DATE": None, "CRS_DEP_TIME": None, "TAIL_NUM": None},
+            {"FL_DATE": "2024-03-01", "CRS_DEP_TIME": 800},  # almost no fields
+        ]
+    )
+
+    result = lookup.features(queries)
+
+    assert len(result) == 4
+    for i in range(4):
+        assert result["PREV_LEG_STATUS"].iloc[i] == 0
+        assert result["ORIGIN_ARR_COUNT"].iloc[i] == 0
+        assert result["PREV_ARR_DELAY"].iloc[i] == 9.5
+        assert result["ORIGIN_ARR_DELAY_MEAN"].iloc[i] == 7.0
+    assert lookup.last_stats["flights"] == 4
+
+
+def test_order_is_preserved_in_a_mixed_batch(store):
+    data = synthetic_day_rows()
+    lookup = store(data)
+    day = data[data["FL_DATE"] == "2024-03-03"].drop_duplicates("TAIL_NUM")
+    queries = day.iloc[::-1].reset_index(drop=True)
+    forward = lookup.features(day.reset_index(drop=True))
+    backward = lookup.features(queries)
+
+    pd.testing.assert_frame_equal(
+        forward.iloc[::-1].reset_index(drop=True), backward, check_dtype=False
+    )
+
+
+def test_fallback_means_come_from_the_training_parquet(store, tmp_path):
+    store(synthetic_day_rows(days=2))
+    training = pd.DataFrame(
+        {"PREV_ARR_DELAY": [10.0, 20.0], "ORIGIN_ARR_COUNT": [1, 2], "OTHER": [1, 2]}
+    )
+    training.to_parquet(tmp_path / "training.parquet")
+
+    fallback = build_fallback(tmp_path / "store", tmp_path / "training.parquet")
+
+    assert fallback == {
+        "PREV_ARR_DELAY": 15.0
+    }  # counts and other columns are not filled
+
+
+def test_from_env_and_invalid_history(store, tmp_path, monkeypatch):
+    store(synthetic_day_rows(days=2))
+    monkeypatch.delenv("LOOKUP_STORE_PATH", raising=False)
+    assert FlightLookup.from_env() is None
+
+    monkeypatch.setenv("LOOKUP_STORE_PATH", str(tmp_path / "store"))
+    monkeypatch.setenv("LOOKUP_HISTORY", "previous_days")
+    assert FlightLookup.from_env().history == "previous_days"
+    with pytest.raises(ValueError):
+        FlightLookup.open(tmp_path / "store", history="whenever")
+
+
+def test_benchmark_runs_on_the_store(store, tmp_path):
+    store(synthetic_day_rows())
+
+    report = lookup_module.benchmark(tmp_path / "store", batch=20, runs=2)
+
+    assert report["batch"] == 20 and report["ms_median"] > 0
