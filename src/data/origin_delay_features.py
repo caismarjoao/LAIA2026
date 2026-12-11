@@ -25,7 +25,9 @@ taken off before its own cutoff only by leaving early, e.g. with lead 0).
 
 Time zones: arrivals at and departures from ORIGIN are all local times of that
 airport, so they are compared directly. Delays are added to the scheduled
-datetime, so flights crossing midnight need no special case.
+datetime, so flights crossing midnight need no special case. The arrival day
+across the date line, and arrivals with an inconsistent schedule (never used),
+are handled in src/data/flight_times.py (#68).
 """
 
 import numpy as np
@@ -35,6 +37,7 @@ from src.data.flight_times import (
     SCHEDULE_COLUMNS,
     arrival_delay,
     outcome_minutes,
+    scheduled_departure,
     scheduled_times,
 )
 
@@ -103,7 +106,7 @@ def add_origin_delay_features(
     count = np.zeros(len(df), dtype="int32")
     mean, worst, share = (np.full(len(df), np.nan) for _ in range(3))
 
-    known = np.flatnonzero(~np.isnan(delay))
+    known = np.flatnonzero(~np.isnan(delay) & ~np.isnat(sched_arr))
     arrivals_by_airport = {
         airport: known[positions]
         for airport, positions in pd.Series(known).groupby(dest[known]).indices.items()
@@ -148,7 +151,7 @@ def add_origin_departure_features(
     if missing:
         raise ValueError(f"Missing columns for origin-departure features: {missing}")
 
-    dep, _ = scheduled_times(df)
+    dep = scheduled_departure(df)
     dep_delay = outcome_minutes(df, "DEP_DELAY")
     taxi_out = outcome_minutes(df, "TAXI_OUT")
     scheduled = _to_minutes(dep)

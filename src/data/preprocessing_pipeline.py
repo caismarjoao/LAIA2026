@@ -37,6 +37,25 @@ def print_parquet_summary(path: PathLike) -> None:
     print(f"\nNumber of rows: {parquet_file.metadata.num_rows}")
 
 
+def add_other_flight_features(data: pd.DataFrame, config: dict) -> pd.DataFrame:
+    """Features from other flights (#55, #54), with the configured parameters.
+
+    Every section uses the same prediction time (prediction.lead_minutes); the
+    anti-leakage tests (#68) call this function, so they check what is trained.
+    """
+    lead_minutes = config.get("prediction", {}).get("lead_minutes")
+    for section, add_features in (
+        ("previous_leg", add_previous_leg_features),
+        ("origin_delays", add_origin_delay_features),
+        ("origin_departures", add_origin_departure_features),
+    ):
+        if config.get(section) is not None:
+            if lead_minutes is None:
+                raise ValueError(f"'{section}' needs prediction.lead_minutes")
+            data = add_features(data, lead_minutes=lead_minutes, **config[section])
+    return data
+
+
 def preprocess_data(
     data_path: PathLike,
     config_path: PathLike,
@@ -61,16 +80,7 @@ def preprocess_data(
 
     # FEATURES FROM OTHER FLIGHTS (#55, #54): only outcomes known before the
     # prediction time, computed after cancelled/diverted legs are removed.
-    lead_minutes = config.get("prediction", {}).get("lead_minutes")
-    for section, add_features in (
-        ("previous_leg", add_previous_leg_features),
-        ("origin_delays", add_origin_delay_features),
-        ("origin_departures", add_origin_departure_features),
-    ):
-        if config.get(section) is not None:
-            if lead_minutes is None:
-                raise ValueError(f"'{section}' needs prediction.lead_minutes")
-            data = add_features(data, lead_minutes=lead_minutes, **config[section])
+    data = add_other_flight_features(data, config)
     remove_after = (
         config.get("schema", {}).get("columns", {}).get("remove_after_features", [])
     )
