@@ -1,0 +1,30 @@
+# Alertas de drift das features de entrada (Issue #72).
+# Métricas expostas por `python -m src.monitoring.drift_job serve` (porta 9108).
+# Os limiares de PSI/categorias novas estão em src/monitoring/drift.py e saem
+# como flight_delay_drift_threshold; aqui só se reage ao estado já calculado.
+groups:
+  - name: flight-delay-input-drift
+    rules:
+      - alert: InputDriftWarn
+        expr: flight_delay_drift_status == 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Drift moderado em {{ $labels.feature }} (PSI > 0.1 ou categorias novas > 5%)"
+
+      - alert: InputDriftAlert
+        expr: flight_delay_drift_status == 2
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Drift forte em {{ $labels.feature }} (PSI > 0.25 ou categorias novas > 15%)"
+
+      - alert: DriftJobFailing
+        expr: flight_delay_drift_last_run_success == 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "O job de drift falhou nas últimas execuções (ver logs do contentor)"

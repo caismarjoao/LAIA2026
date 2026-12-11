@@ -54,9 +54,12 @@ both are optional (see [Request id](#request-id)).
 ### Input handling rules
 
 - **Extra fields are ignored**, not rejected. Raw BTS records contain columns the
-  model does not use (`ORIGIN`, `CRS_ARR_TIME`, ...). Only the 12 features in
-  `MODEL_FEATURES` are passed to the model, so post-departure fields such as
-  `DEP_DELAY` or `ARR_DELAY` can never reach it, even if sent.
+  model does not use (`ORIGIN`, `CRS_ARR_TIME`, ...). Only an allowlist reaches
+  the model: the 8 fields of `MODEL_FEATURES` (table above) plus the calendar
+  columns derived from `FL_DATE` that models trained before #51 still expect
+  (`LEGACY_MODEL_FEATURES`). The model then uses exactly its own
+  `feature_names_in_`, so post-departure fields such as `DEP_DELAY` or
+  `ARR_DELAY` can never reach it, even if sent.
 - **Unseen categorical values** (new carrier, airport or tail number) are accepted;
   the encoders handle them (`handle_unknown`).
 - **Missing values** (absent key, `null` or `""`) are imputed by the trained pipeline.
@@ -96,7 +99,8 @@ The API loads the model with alias `champion` from the MLflow Model Registry
 (`MODEL_NAME`, `MODEL_ALIAS`) and refuses to start
 ([`contract.py`](contract.py)) if:
 
-- the model's features differ from `MODEL_FEATURES`;
+- the model's features differ from `MODEL_FEATURES` (or, for a champion trained
+  before #51, from `LEGACY_MODEL_FEATURES`);
 - the model uses post-departure / target fields;
 - the model has a class without a category name.
 
@@ -185,6 +189,36 @@ raw value stays in `outcome_json`) instead of rejecting the whole delivery.
 
 - `GET /health` → `{"status": "ok", "model": {"name", "alias", "version"}}`
 - `GET /features` → features expected by the loaded model
+- `GET /metrics` → Prometheus metrics (text format), described below
+
+## Prometheus metrics (`GET /metrics`)
+
+Defined in [`metrics.py`](metrics.py), for Prometheus to scrape.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `http_requests_total` | counter | `endpoint`, `method`, `status` | Requests answered |
+| `http_request_duration_seconds` | histogram | `endpoint` | Time to answer |
+| `classify_batch_size` | histogram | — | Flights per `/classify` request |
+| `predictions_total` | counter | `category`, `mode` | Predicted classes |
+| `classify_errors_total` | counter | `type` = `validation` (422) / `inference` (500) | Failed `/classify` requests |
+| `labels_deliveries_total` | counter | `status` = `received` / `duplicate` / `rejected` / `failed` / `not_stored`, `mode` | `/labels` deliveries |
+| `labels_received_total` | counter | `category`, `mode` | True classes delivered (a repeated delivery is counted once) |
+| `model_info` | gauge (= 1) | `name`, `alias`, `version` | Model being served |
+| `process_*` | — | — | CPU, memory and open files of the API process (Linux) |
+
+- `endpoint` is the route template (`/classify`, `/labels`, ...); unknown paths
+  are grouped as `unmatched`, and scrapes of `/metrics` are not counted.
+- `mode` is `live`, `sandbox` or `unknown` (no or unrecognised `mode`), so
+  sandbox traffic can be excluded from live dashboards.
+
+Examples (PromQL):
+
+```promql
+sum by (category) (rate(predictions_total{mode="live"}[1h]))                  # predicted class mix
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{endpoint="/classify"}[5m])))
+sum(rate(http_requests_total{endpoint="/classify", status=~"5.."}[5m]))        # server errors
+```
 
 ## Verification
 

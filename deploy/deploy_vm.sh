@@ -104,6 +104,62 @@ if [[ -z "$CONTAINER_ID" ]]; then
     exit 1
 fi
 
+# Prometheus + Grafana (issue #60). Runs only after the API is healthy and
+# never fails the deployment: the API is already serving, so a monitoring
+# problem is reported as a warning.
+wait_for_url() {
+    local name="$1" url="$2"
+    for _ in $(seq 1 60); do
+        if curl --fail --silent --max-time 5 "$url" > /dev/null; then
+            echo "OK - $name is up"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "WARNING: $name did not answer on $url"
+    "${COMPOSE[@]}" logs --tail=40 "$name" || true
+    return 1
+}
+
+deploy_monitoring() {
+    if [[ -z "${GRAFANA_ADMIN_PASSWORD:-}" ]]; then
+        echo "WARNING: GRAFANA_ADMIN_PASSWORD secret is not set; monitoring not deployed"
+        return 0
+    fi
+
+    # Configuration folder named after its content: a change gives a new path,
+    # so Compose recreates the containers; no change leaves them running.
+    local hash staging
+    hash=$(
+        cd deploy/monitoring &&
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum |
+            sha256sum | cut -c1-12
+    )
+    export MONITORING_DIR="$DEPLOY_DIR/monitoring-$hash"
+
+    if [[ ! -d "$MONITORING_DIR" ]]; then
+        staging="$MONITORING_DIR.tmp"
+        rm -rf -- "$staging"
+        cp -r deploy/monitoring "$staging"
+        # Grafana and Prometheus do not run as this user: files must be readable.
+        chmod -R a+rX "$staging"
+        mv -- "$staging" "$MONITORING_DIR"
+    fi
+
+    echo "Deploying monitoring (configuration $hash)..."
+    if ! "${COMPOSE[@]}" up -d --no-build prometheus grafana; then
+        echo "WARNING: monitoring containers could not be started"
+        return 0
+    fi
+
+    # Keep only the configuration in use.
+    find "$DEPLOY_DIR" -maxdepth 1 -type d -name 'monitoring-*' \
+        ! -path "$MONITORING_DIR" -exec rm -rf -- {} +
+
+    wait_for_url prometheus http://127.0.0.1:9090/-/ready || true
+    wait_for_url grafana http://127.0.0.1:3000/api/health || true
+}
+
 echo "Checking inference health..."
 
 for attempt in $(seq 1 90); do
@@ -131,6 +187,8 @@ for attempt in $(seq 1 90); do
 
             echo "OK - Inference deployed successfully"
             echo "Image: $IMAGE_REF"
+
+            deploy_monitoring || echo "WARNING: monitoring deployment failed"
             exit 0
         fi
     fi

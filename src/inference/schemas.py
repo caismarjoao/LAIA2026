@@ -6,8 +6,9 @@ Response: {"classifications": ["moderate_delay", "on_time", ...]}
 Design decisions:
 - The evaluator sends RAW BTS records with the original column names. They will
   contain more columns than our model uses, so unknown keys are IGNORED (not
-  rejected). Only MODEL_FEATURES ever reach the model, which is what prevents
-  leakage: a DEP_DELAY sent by mistake is simply discarded.
+  rejected). Only the allowlist (MODEL_FEATURES, plus the calendar columns of
+  LEGACY_MODEL_FEATURES for pre-#51 models) ever reaches the model, which is
+  what prevents leakage: a DEP_DELAY sent by mistake is simply discarded.
 - FL_DATE is the source of truth for the calendar features. MONTH, DAY_OF_MONTH,
   DAY_OF_WEEK and cyclical features are derived from it inside the pipeline,
   while YEAR and QUARTER are excluded to avoid temporal drift (Issue #51).

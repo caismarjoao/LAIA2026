@@ -1,6 +1,6 @@
 # Guia da VM e do MLflow
 
-Como entrar na VM, confirmar que o MLflow está a correr, treinar o modelo e ver os resultados no Dashboard.
+Como entrar na VM, confirmar que o MLflow está a correr, treinar o modelo, ver os resultados no Dashboard e abrir a monitorização (Prometheus e Grafana).
 
 | | |
 |---|---|
@@ -236,6 +236,25 @@ print(c.execute('''SELECT p.mode, COUNT(*), AVG(p.prediction = l.label)
 "
 ```
 
+### Relatório de desempenho live (macro-F1)
+
+O `src/monitoring/performance.py` junta predições e labels e calcula o macro-F1 (a métrica do leaderboard), a accuracy e as métricas por classe, sempre comparados com o baseline "sempre `on_time`" calculado nos mesmos voos. Usa só tráfego `live` (o `sandbox` e os pedidos sem `mode` ficam de fora) e abre a base só para leitura, por isso pode correr com a API a funcionar.
+
+```bash
+docker exec flight-delay-inference python -m src.monitoring.performance \
+    --db /app/logs/predictions.db --out /app/logs/reports
+docker cp flight-delay-inference:/app/logs/reports ./reports
+```
+
+| Ficheiro | Conteúdo |
+|---|---|
+| `report.json` | Janela das últimas 24 h que já têm labels (`--window-hours`) e total: nº de predições, cobertura de labels, métricas e baseline |
+| `over_time.csv` | Uma linha por dia (`--freq`), para o gráfico do macro-F1 ao longo do tempo |
+| `by_model_version.csv` | Métricas por versão do modelo |
+| `by_carrier.csv`, `by_origin.csv` | Por companhia e por aeroporto de origem, piores primeiro; só grupos com pelo menos `--min-samples` voos com label (100) |
+
+As labels `live` só chegam no dia seguinte aos voos, por isso a janela termina na última predição que já tem label. Para ver o `sandbox`: `--mode sandbox`.
+
 Para analisar no teu computador, cria primeiro uma cópia consistente. Não copies só o `predictions.db`: os registos mais recentes podem ainda estar no ficheiro `-wal`.
 
 ```bash
@@ -262,6 +281,95 @@ import pandas as pd
 df = pd.read_sql("SELECT * FROM predictions", sqlite3.connect("predictions_export.db"))
 ```
 
+## 7. Drift das features de entrada
+
+O job `src/monitoring/drift_job.py` compara os pedidos `live` registados (por defeito, as últimas 24 h) com a distribuição do treino em `src/monitoring/drift_reference.json`. O tráfego `sandbox` fica de fora. Limiares: PSI > 0,1 `warn` e > 0,25 `alert`; categorias nunca vistas > 5% `warn` e > 15% `alert`; janelas com menos de 500 voos não são avaliadas (`insufficient_data`).
+
+Uma execução (escreve `drift_report.json`, `drift_history.csv` e `drift.prom` em `--out`):
+
+```bash
+docker exec flight-delay-inference python -m src.monitoring.drift_job run \
+  --db /app/logs/predictions.db --out /app/logs/drift
+```
+
+Para o Prometheus, `serve` repete o cálculo a cada `--interval` segundos e expõe as métricas `flight_delay_drift_*` em `:9108/metrics`:
+
+```bash
+docker exec -d flight-delay-inference python -m src.monitoring.drift_job serve \
+  --db /app/logs/predictions.db --out /app/logs/drift --interval 3600
+```
+
+Configuração de scrape (a juntar à do Prometheus do #60) e alertas em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml):
+
+```yaml
+scrape_configs:
+  - job_name: flight-delay-drift
+    scrape_interval: 5m
+    static_configs:
+      - targets: ["127.0.0.1:9108"]
+```
+
+O `docker exec -d` não sobrevive a um redeploy do contentor: depois de cada deploy, volta a lançar o comando. O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
+
+
+## 8. Monitorização: Prometheus e Grafana
+
+O Prometheus recolhe a cada 15 segundos as métricas da API (`/metrics`), e o Grafana mostra-as em dashboards. Os dois correm em Docker na VM, ao lado da API, e são instalados pelo mesmo deploy automático.
+
+| | |
+|---|---|
+| **Grafana** | <http://10.17.0.220:3000>, utilizador `admin`, password no secret `GRAFANA_ADMIN_PASSWORD` |
+| **Dashboard de sistema** | pasta **Flight Delay** → **Flight Delay API - System** (é também a página inicial) |
+| **Prometheus** | só dentro da VM, em `127.0.0.1:9090` (não tem login, por isso não fica exposto) |
+| **Configuração** | [`deploy/monitoring/`](deploy/monitoring/): scrape, datasource e dashboards em JSON |
+| **Volumes Docker** | `flight-delay-inference_prometheus_data` (90 dias ou 5 GB de histórico) e `flight-delay-inference_grafana_data` (utilizadores e definições) |
+
+### 8.1. Primeira instalação: criar o secret
+
+Antes do primeiro deploy com monitorização, cria o secret com a password do Grafana: no GitHub, **Settings** → **Secrets and variables** → **Actions** → **New repository secret**, com o nome `GRAFANA_ADMIN_PASSWORD`.
+
+Enquanto o secret não existir, o deploy instala só a API e mostra o aviso `GRAFANA_ADMIN_PASSWORD secret is not set; monitoring not deployed`.
+
+A password só é aplicada quando o volume do Grafana é criado, no primeiro arranque. Para a mudar mais tarde, usa o Grafana (**Profile** → **Change password**) ou, dentro da VM:
+
+```bash
+docker exec flight-delay-grafana grafana cli admin reset-admin-password '<nova password>'
+```
+
+### 8.2. Abrir o Grafana
+
+Com a VPN ligada, abre <http://10.17.0.220:3000>.
+
+Se a página não abrir (porto bloqueado na rede do DEI), usa um túnel SSH. No teu computador:
+
+```bash
+ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 admin@10.17.0.220
+```
+
+Enquanto essa sessão estiver aberta, o Grafana fica em <http://localhost:3000> e o Prometheus em <http://localhost:9090>. Em **Status** → **Targets** do Prometheus, o job `inference` deve estar **UP**.
+
+### 8.3. Alterar um dashboard
+
+Os dashboards vêm dos ficheiros JSON do repositório: as alterações feitas no Grafana **não são guardadas**. Para mudar um dashboard:
+
+1. Edita-o no Grafana até ficar como queres.
+2. Exporta o JSON: **Share** → **Export** → **Save to file**.
+3. Substitui o ficheiro em `deploy/monitoring/grafana/dashboards/` e faz push.
+
+O deploy recria o Prometheus e o Grafana só quando algum ficheiro de `deploy/monitoring/` muda. Os volumes são mantidos, por isso o histórico das métricas não se perde.
+
+### 8.4. Ver o estado dentro da VM
+
+```bash
+docker ps --filter name=flight-delay
+curl -s http://127.0.0.1:9090/-/ready
+curl -s http://127.0.0.1:3000/api/health
+docker logs --tail 50 flight-delay-prometheus
+docker logs --tail 50 flight-delay-grafana
+```
+
+Tal como o volume das predições, **nunca corras `docker compose down -v` nem `docker volume rm`** nestes volumes.
+
 ## Problemas comuns
 
 | O que acontece | Causa provável | O que fazer |
@@ -271,3 +379,5 @@ df = pd.read_sql("SELECT * FROM predictions", sqlite3.connect("predictions_expor
 | Erro `401` ou de autenticação no treino | Credenciais erradas no `.env` | Confirma o `MLFLOW_TRACKING_USERNAME` e o `MLFLOW_TRACKING_PASSWORD` |
 | `ModuleNotFoundError: No module named 'src'` | Corrido da pasta errada ou sem `-m` | Corre `python -m src.models.train` na raiz do repositório |
 | `FileNotFoundError` em `bts.parquet` | Faltam os dados processados | Segue o [passo 4.3](#43-confirmar-que-tens-os-dados) |
+| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 7.1](#81-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 7.2](#82-abrir-o-grafana) |
+| Painéis do Grafana sem dados | O Prometheus não consegue ler a API | Em **Status** → **Targets** do Prometheus, o job `inference` tem de estar **UP**; confirma `curl http://127.0.0.1:8080/metrics` na VM |

@@ -196,6 +196,8 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+          # Grafana admin password (monitoring is skipped while it is not set)
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
           EXPECTED_VM_IP: "10.17.0.220"
         run: |
           set -euo pipefail
@@ -214,3 +216,4 @@ jobs:
           echo "VM: 10.17.0.220" >> "$GITHUB_STEP_SUMMARY"
           echo "Image: \`$IMAGE_REF\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Health: http://10.17.0.220:8080/health" >> "$GITHUB_STEP_SUMMARY"
+          echo "Grafana: http://10.17.0.220:3000" >> "$GITHUB_STEP_SUMMARY"

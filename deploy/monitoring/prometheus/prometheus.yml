@@ -1,0 +1,20 @@
+# Prometheus scrape configuration (issue #60).
+# Prometheus runs with network_mode: host on the VM, like the inference API,
+# so the API is reached on the loopback address. Metrics: src/inference/metrics.py
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: inference
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8080"]
+        labels:
+          service: flight-delay-inference
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9090"]

@@ -44,7 +44,8 @@ flight-delay-prediction/
 │   │   └── schemas.py                 # Definição dos formatos de entrada e saída da API
 │   │
 │   ├── monitoring/
-│   │   └── drift.py                   # Drift das features de entrada (PSI/KS/qui-quadrado, categorias novas)
+│   │   ├── drift.py                   # Drift das features de entrada (PSI/KS/qui-quadrado, categorias novas)
+│   │   └── performance.py             # Macro-F1 live a partir do /labels (janela, por dia, companhia, origem, versão)
 │   │
 │   └── utils/
 │       ├── config.py                  # Gestão de configurações globais do projeto

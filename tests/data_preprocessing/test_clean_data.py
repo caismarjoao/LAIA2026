@@ -42,6 +42,19 @@ def test_handle_missing_values_drops_rows(dummy_data):
     ), "Ainda restam valores nulos no DataFrame."
 
 
+def test_missing_outcomes_of_other_flights_do_not_drop_the_flight(dummy_data):
+    """Columns in remove_after_features may be missing (e.g. LATE_AIRCRAFT_DELAY)."""
+    data = dummy_data.drop(columns=["DISTANCE", "TAIL_NUM"]).assign(
+        LATE_AIRCRAFT_DELAY=np.nan
+    )
+    config = {"schema": {"columns": {"remove_after_features": ["LATE_AIRCRAFT_DELAY"]}}}
+
+    cleaned = clean_data(data, config)
+
+    assert len(cleaned) == len(data)
+    assert len(handle_missing_values(data)) == 0
+
+
 def test_preprocessor_handles_missing_values_and_unknown_categories(dummy_data):
     """
     Testa o Transformer simulando a vida real (Fit no Treino, Transform no Teste).

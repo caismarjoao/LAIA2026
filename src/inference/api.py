@@ -2,15 +2,17 @@
 
 import json
 import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
+from src.inference import metrics
 from src.inference.contract import assert_model_contract
 from src.inference.model_loader import load_registered_model
 from src.inference.predict import predict_flights
@@ -35,6 +37,7 @@ async def lifespan(app: FastAPI):
     # A wrong or leaky model must NOT be served.
     assert_model_contract(model)
     app.state.model, app.state.model_info = model, info
+    metrics.set_model_info(info)
 
     # Disabled when PREDICTION_LOG_PATH is not set (e.g. unit tests, local runs).
     prediction_logger = PredictionLogger.from_env()
@@ -55,17 +58,44 @@ app = FastAPI(
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    """Give every request an id (returned in X-Request-ID) and a UTC timestamp.
+    """Request id, UTC timestamp and Prometheus metrics of every request.
 
-    An endpoint may replace the id with the one sent in the body (the
-    leaderboard's request_id); the header then returns that one.
+    The id is returned in X-Request-ID. An endpoint may replace it with the one
+    sent in the body (the leaderboard's request_id); the header then returns
+    that one.
     """
     incoming = request.headers.get(REQUEST_ID_HEADER, "")
     request.state.request_id = clean_request_id(incoming) or uuid.uuid4().hex
     request.state.received_at = datetime.now(timezone.utc)
-    response = await call_next(request)
+    started = time.perf_counter()
+    status = 500  # if the endpoint raises, the client gets a 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    finally:
+        _observe_request(request, status, time.perf_counter() - started)
     response.headers[REQUEST_ID_HEADER] = request.state.request_id
     return response
+
+
+def _observe_request(request: Request, status: int, seconds: float) -> None:
+    # Route template, not the raw path: unknown paths must not create series.
+    route = request.scope.get("route")
+    endpoint = getattr(route, "path", None) or "unmatched"
+    if endpoint == "/metrics":
+        return  # the scraper's own requests are not traffic
+    metrics.observe_request(endpoint, request.method, status, seconds)
+    if endpoint == "/classify":
+        if status == 422:
+            metrics.observe_classify_error("validation")
+        elif status >= 500:
+            metrics.observe_classify_error("inference")
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics():
+    body, content_type = metrics.render()
+    return Response(content=body, media_type=content_type)
 
 
 @app.get("/health")
@@ -95,6 +125,7 @@ def classify(payload: ClassifyRequest, request: Request):
         logger.exception("Inference or response validation failed")
         raise HTTPException(status_code=500, detail="Inference failed")
 
+    metrics.observe_predictions(response.classifications, payload.mode)
     _log_predictions(request, flights, response.classifications, payload.mode)
     return response
 
@@ -136,6 +167,7 @@ async def labels(request: Request):
         payload = LabelsRequest.model_validate(json.loads(body))
     except (ValueError, ValidationError) as exc:  # JSONDecodeError is a ValueError
         _log_invalid_labels(body, exc)
+        metrics.observe_labels("rejected", mode=None)
         return {"status": "rejected"}
 
     request.state.request_id = payload.request_id
@@ -146,6 +178,7 @@ async def labels(request: Request):
             payload.request_id,
             payload.mode,
         )
+        metrics.observe_labels("not_stored", payload.mode, payload.labels)
         return {"status": "received"}
 
     try:
@@ -159,6 +192,7 @@ async def labels(request: Request):
         )
     except Exception:
         logger.exception("Could not store labels for request %s", payload.request_id)
+        metrics.observe_labels("failed", payload.mode)
         return JSONResponse(status_code=503, content={"status": "retry later"})
 
     logger.info(
@@ -168,6 +202,11 @@ async def labels(request: Request):
         stored,
         duplicates,
     )
+    # A repeated delivery is counted, but its labels only once.
+    if stored:
+        metrics.observe_labels("received", payload.mode, payload.labels)
+    else:
+        metrics.observe_labels("duplicate", payload.mode)
     return {"status": "received"}
 
 

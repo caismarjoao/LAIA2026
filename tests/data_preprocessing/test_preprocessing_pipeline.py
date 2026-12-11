@@ -1,9 +1,19 @@
+import csv
+
 import pytest
 import pandas as pd
 from pathlib import Path
 from unittest.mock import patch
 
 from src.data.preprocessing_pipeline import preprocess_data, print_parquet_summary
+from src.inference.contract import LEAKAGE_FEATURES
+
+PROJECT_CONFIG = (
+    Path(__file__).resolve().parents[2]
+    / "configs"
+    / "datasets"
+    / "bts_flights_config.yaml"
+)
 
 
 def test_preprocess_data_end_to_end(dummy_data, dummy_config, tmp_path):
@@ -136,3 +146,76 @@ def test_other_flight_features_added_and_arr_delay_never_saved(tmp_path):
     assert saved.loc[1, "ORIGIN_ARR_COUNT"] == 1
     assert saved.loc[1, "ORIGIN_ARR_DELAY_MEAN"] == 20
     assert len(saved) == len(processed) == 3
+
+
+# A subset of the 109 PREZIP columns, in file order, with values as the BTS
+# writes them (quoted text, "0.00" flags, empty cells, trailing comma).
+# fmt: off
+PREZIP_HEADER = [
+    "Year", "Quarter", "Month", "DayofMonth", "DayOfWeek", "FlightDate",
+    "Reporting_Airline", "Tail_Number", "Flight_Number_Reporting_Airline",
+    "OriginAirportID", "Origin", "DestAirportID", "Dest", "CRSDepTime", "DepTime",
+    "DepDelay", "TaxiOut", "WheelsOff", "CRSArrTime", "ArrTime", "ArrDelay",
+    "ArrDelayMinutes", "Cancelled", "Diverted", "CRSElapsedTime", "Flights",
+    "Distance", "CarrierDelay", "LateAircraftDelay", "Div1Airport",
+]
+# fmt: on
+
+
+def _prezip_row(date, tail, route, dep, arr, arr_delay, cancelled=0, late=""):
+    (origin_id, origin), (dest_id, dest) = route
+    year, month, day = (int(part) for part in date.split("-"))
+    # fmt: off
+    return [
+        year, 1, month, day, 4, date, "AA", tail, "100", origin_id, origin,
+        dest_id, dest, f"{dep:04d}", f"{dep + 5:04d}", "5.00", "12.00",
+        f"{dep + 17:04d}", f"{arr:04d}", "", f"{arr_delay:.2f}",
+        f"{max(arr_delay, 0):.2f}", f"{cancelled:.2f}", "0.00", "90.00", "1.00",
+        "500.00", "", late, "",
+    ]
+    # fmt: on
+
+
+def _write_prezip_month(raw, rows):
+    year = rows[0][0]
+    (raw / str(year)).mkdir(parents=True, exist_ok=True)
+    with (raw / str(year) / f"{year}_01.csv").open("w", newline="") as f:
+        writer = csv.writer(f, quoting=csv.QUOTE_NONNUMERIC)
+        writer.writerow(PREZIP_HEADER + [""])
+        for row in rows:
+            writer.writerow(row + [""])
+
+
+def test_prezip_files_end_to_end_with_project_config(tmp_path):
+    """#57/#68: raw PREZIP files -> only 2022-2023, pipeline names, no outcome saved."""
+    a, b, c = (10001, "AAA"), (10002, "BBB"), (10003, "CCC")
+    raw = tmp_path / "raw"
+    _write_prezip_month(
+        raw,
+        [
+            # N1 lands at BBB at 09:50 (20 min late), before the next leg's cutoff.
+            _prezip_row("2022-01-10", "N1", (a, b), 800, 930, 20.0, late="5.00"),
+            # On time: LateAircraftDelay is empty and must not drop the flight.
+            _prezip_row("2022-01-10", "N1", (b, c), 1100, 1230, -5.0),
+            _prezip_row("2022-01-10", "N2", (a, c), 900, 1030, 0.0, cancelled=1),
+        ],
+    )
+    _write_prezip_month(raw, [_prezip_row("2023-01-05", "N3", (a, b), 800, 930, 70)])
+    _write_prezip_month(raw, [_prezip_row("2024-01-05", "N4", (a, b), 800, 930, 0)])
+    output = tmp_path / "bts.parquet"
+
+    preprocess_data(raw, PROJECT_CONFIG, output)
+
+    saved = pd.read_parquet(output)
+    assert sorted(saved["FL_DATE"]) == ["2022-01-10", "2022-01-10", "2023-01-05"]
+    assert set(saved.columns) & LEAKAGE_FEATURES == {"DELAY_CLASS"}
+    assert not {"CarrierDelay", "WheelsOff", "Div1Airport"} & set(saved.columns)
+    assert {"OP_UNIQUE_CARRIER", "TAIL_NUM", "ORIGIN", "DEST"} <= set(saved.columns)
+    second_leg = saved[saved["CRS_DEP_TIME"] == 1100].iloc[0]
+    assert second_leg["PREV_LEG_STATUS"] == 1
+    assert second_leg["PREV_ARR_DELAY"] == 20
+    assert list(saved.sort_values(["FL_DATE", "CRS_DEP_TIME"])["DELAY_CLASS"]) == [
+        1,
+        0,
+        2,
+    ]
