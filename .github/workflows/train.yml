@@ -27,8 +27,16 @@ jobs:
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
 
       - name: Treino
+        env:
+          # MODO RÁPIDO (enquanto se fecham issues): só o HGB e retreino com 10%.
+          # Apagar estas duas linhas para voltar ao fluxo completo: os 3 modelos
+          # comparados com TRAIN_FRACTION e o vencedor retreinado com 100% dos dados.
+          TRAIN_MODELS: hist_gradient_boosting
+          REFIT_FRACTION: "0.1"
         run: |
           mkdir -p outputs
+          # "-e VAR" sem valor só passa a variável se estiver definida acima;
+          # se não estiver, o train_model usa o valor por omissão.
           docker run --rm --network host \
             -v /home/admin/data:/app/data \
             -v ${{ github.workspace }}/outputs:/app/outputs \
@@ -37,6 +45,8 @@ jobs:
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
             -e TRAIN_FRACTION=0.1 \
+            -e TRAIN_MODELS \
+            -e REFIT_FRACTION \
             flight-train:${{ github.sha }} python -m src.models.train_model
 
       - name: Guardar artefactos

@@ -1,18 +1,21 @@
-"""Treino multi-modelo com registo no MLflow (Issue #59).
+"""Treino multi-modelo com registo no MLflow (Issues #59 e #65).
 
-Uma execução treina todos os modelos configurados em configs/models.yaml com
-o mesmo split, a mesma amostra de treino e a mesma seed. Cada modelo fica num
-run MLflow próprio (nested), dentro de um run pai que guarda os parâmetros
-comuns e a tabela de comparação (comparison/models.csv).
+Uma execução treina os modelos configurados em configs/models.yaml (todos, ou só
+os de TRAIN_MODELS) com o mesmo split, a mesma amostra de treino e a mesma seed.
+Cada modelo fica num run MLflow próprio (nested, stage=selection), dentro de um
+run pai que guarda os parâmetros comuns e a tabela de comparação
+(comparison/models.csv).
 
-Os modelos treinados ficam guardados apenas no MLflow (artifacts de cada run).
 O melhor modelo (SELECTION_METRIC; em empate técnico, até SELECTION_TOLERANCE,
-ganha o mais leve) é registado no Model Registry e promovido a champion se
-superar o atual; a API carrega o champion.
+ganha o mais leve) é retreinado com os mesmos hiperparâmetros em todos os dados
+(treino + teste, amostra REFIT_FRACTION) num run nested próprio (stage=refit).
+É esse modelo retreinado que é registado no Model Registry, com as métricas de
+teste do run de seleção em tags da versão. Cada versão nova recebe o alias
+staging; passa a champion se superar o atual. A API carrega o champion.
 
 Uso: python -m src.models.train_model
-  TRAIN_FRACTION=0.2  SPLIT_DATE=2023-07-01  COMPARE_RANDOM_SPLIT=false
-  SELECTION_TOLERANCE=0.005
+  TRAIN_FRACTION=0.2  REFIT_FRACTION=1.0  TRAIN_MODELS=  (vazio = todos)
+  SPLIT_DATE=2023-07-01  COMPARE_RANDOM_SPLIT=false  SELECTION_TOLERANCE=0.005
 """
 
 import json
@@ -47,7 +50,7 @@ from src.models.model_factory import (
     get_model_params,
     load_models_config,
 )
-from src.models.promote_model import model_name, promote_if_better
+from src.models.promote_model import model_name, promote_if_better, set_staging
 from src.models.split import (
     DEFAULT_SPLIT_DATE,
     random_split_comparison,
@@ -65,11 +68,22 @@ from src.models.tracking import (
 
 load_dotenv()
 
-TRAIN_FRACTION = float(os.environ.get("TRAIN_FRACTION", "0.2"))
-if not 0 < TRAIN_FRACTION <= 1:
-    raise ValueError(
-        f"TRAIN_FRACTION tem de estar entre 0 e 1, recebido {TRAIN_FRACTION}"
-    )
+
+def fraction_from_env(name: str, default: str) -> float:
+    value = float(os.environ.get(name) or default)  # vazio = valor por omissão
+    if not 0 < value <= 1:
+        raise ValueError(f"{name} tem de estar entre 0 e 1, recebido {value}")
+    return value
+
+
+# Amostra do período de treino usada para comparar os modelos.
+TRAIN_FRACTION = fraction_from_env("TRAIN_FRACTION", "0.2")
+# Amostra de todos os dados (treino + teste) usada para retreinar o vencedor.
+REFIT_FRACTION = fraction_from_env("REFIT_FRACTION", "1.0")
+# Modelos a comparar, separados por vírgulas; vazio = todos os de configs/models.yaml.
+TRAIN_MODELS = [
+    m.strip() for m in os.environ.get("TRAIN_MODELS", "").split(",") if m.strip()
+]
 
 SPLIT_DATE = os.environ.get("SPLIT_DATE", DEFAULT_SPLIT_DATE)
 COMPARE_RANDOM_SPLIT = os.environ.get("COMPARE_RANDOM_SPLIT", "false").lower() == "true"
@@ -95,6 +109,15 @@ SELECTION_METRIC = "test_f1_macro"
 # do ruído entre treinos repetidos; um ganho tão pequeno não justifica 11x o tamanho.
 SELECTION_TOLERANCE = float(os.environ.get("SELECTION_TOLERANCE", "0.005"))
 SELECTION_TIE_BREAKER = "model_size_mb"
+
+# Métricas do run de seleção copiadas para as tags da versão registada: o modelo
+# retreinado já viu o período de teste, por isso não tem métricas de teste próprias.
+VERSION_METRIC_TAGS = [
+    SELECTION_METRIC,
+    "test_accuracy",
+    "test_balanced_accuracy",
+    "test_f1_weighted",
+]
 
 # Colunas mostradas primeiro na tabela de comparação; as restantes métricas vêm a seguir.
 COMPARISON_COLUMNS = [
@@ -192,6 +215,18 @@ def serialized_size_mb(pipeline) -> float:
         return path.stat().st_size / 1024**2
 
 
+def log_pipeline(pipeline, input_example):
+    """Guarda o pipeline no run ativo, com assinatura, exemplo de input e o código de src/."""
+    return mlflow.sklearn.log_model(
+        sk_model=pipeline,
+        name="model",
+        signature=infer_signature(input_example, pipeline.predict(input_example)),
+        input_example=input_example,
+        code_paths=[str(SRC_DIR)],
+        skops_trusted_types=SKOPS_TRUSTED_TYPES,
+    )
+
+
 def train_and_log_model(
     name, params, X_train, y_train, X_test, y_test, shared_params, lineage
 ):
@@ -204,7 +239,7 @@ def train_and_log_model(
     classifier = pipeline.named_steps["classifier"]
 
     with mlflow.start_run(run_name=name, nested=True) as run:
-        mlflow.set_tags({"model_name": name, **lineage["tags"]})
+        mlflow.set_tags({"model_name": name, "stage": "selection", **lineage["tags"]})
         log_datasets(
             {"training": X_train, "testing": X_test},
             lineage["data_path"],
@@ -233,16 +268,7 @@ def train_and_log_model(
         )
         size_mb = serialized_size_mb(pipeline)
         mlflow.log_metrics({"train_time_seconds": train_time, "model_size_mb": size_mb})
-
-        input_example = X_test.head(5)
-        model_info = mlflow.sklearn.log_model(
-            sk_model=pipeline,
-            name="model",
-            signature=infer_signature(input_example, pipeline.predict(input_example)),
-            input_example=input_example,
-            code_paths=[str(SRC_DIR)],
-            skops_trusted_types=SKOPS_TRUSTED_TYPES,
-        )
+        model_info = log_pipeline(pipeline, X_test.head(5))
 
     print(
         f"   -> {name}: {SELECTION_METRIC}={metrics[SELECTION_METRIC]:.4f} | "
@@ -257,6 +283,95 @@ def train_and_log_model(
         "model_size_mb": size_mb,
         **metrics,
     }
+
+
+def refit_and_log_model(best_row, params, X_all, y_all, refit_params, lineage):
+    """Retreina o modelo vencedor (mesmos hiperparâmetros) em todos os dados, num run
+    nested com stage=refit. Não há métricas de teste: este modelo já viu o teste.
+
+    Devolve {"run_id", "model_uri", "train_time_seconds", "model_size_mb"}.
+    """
+    name = best_row["model"]
+    pipeline = build_pipeline(name, params)
+    classifier = pipeline.named_steps["classifier"]
+
+    with mlflow.start_run(run_name=f"refit_{name}", nested=True) as run:
+        mlflow.set_tags(
+            {
+                "model_name": name,
+                "stage": "refit",
+                "selection_run_id": best_row["run_id"],
+                **lineage["tags"],
+            }
+        )
+        log_datasets(
+            {"training": X_all}, lineage["data_path"], lineage["tags"]["data_md5"]
+        )
+        log_config_files()
+        mlflow.log_params(
+            {
+                **classifier.get_params(),
+                "model_name": name,
+                "model_type": type(classifier).__name__,
+                **refit_params,
+            }
+        )
+
+        inicio_treino = time.perf_counter()
+        pipeline.fit(X_all, y_all)
+        train_time = time.perf_counter() - inicio_treino
+
+        mlflow.log_dict(
+            feature_spec(pipeline, FEATURE_GROUPS), "features/feature_spec.json"
+        )
+        size_mb = serialized_size_mb(pipeline)
+        mlflow.log_metrics({"train_time_seconds": train_time, "model_size_mb": size_mb})
+        model_info = log_pipeline(pipeline, X_all.head(5))
+
+    print(
+        f"   -> refit {name}: {len(X_all)} voos | treino {train_time:.1f}s | {size_mb:.1f} MB"
+    )
+    return {
+        "run_id": run.info.run_id,
+        "model_uri": model_info.model_uri,
+        "train_time_seconds": train_time,
+        "model_size_mb": size_mb,
+    }
+
+
+def version_tags(best_row, refit, refit_params, parent_run_id, lineage) -> dict:
+    """Tags da versão registada: de onde vem, com que código/dados e quão boa é."""
+    return {
+        "model_name": best_row["model"],
+        "selection_run_id": best_row["run_id"],
+        "refit_run_id": refit["run_id"],
+        "parent_run_id": parent_run_id,
+        "git_commit": lineage["tags"]["git_commit"],
+        "data_version": lineage["tags"]["data_version"],
+        "data_md5": lineage["tags"]["data_md5"],
+        "train_fraction": str(TRAIN_FRACTION),
+        "refit_fraction": str(refit_params["refit_fraction"]),
+        "refit_n_rows": str(refit_params["n_refit"]),
+        "refit_date_range": (
+            f"{refit_params['refit_start_date']}..{refit_params['refit_end_date']}"
+        ),
+        "selection_metric": SELECTION_METRIC,
+        **{metric: str(float(best_row[metric])) for metric in VERSION_METRIC_TAGS},
+    }
+
+
+def resolve_model_names(models_config: dict, requested: list[str]) -> list[str]:
+    """Modelos a treinar: os pedidos em TRAIN_MODELS, ou todos se a lista estiver vazia."""
+    configured = list(models_config["models"])
+    if not requested:
+        return configured
+    unknown = sorted(set(requested) - set(configured))
+    if unknown:
+        raise ValueError(
+            f"TRAIN_MODELS tem modelos que não estão em configs/models.yaml: {unknown}. "
+            f"Disponíveis: {configured}"
+        )
+    return list(dict.fromkeys(requested))
 
 
 def select_best(rows: list[dict], tolerance: float | None = None) -> dict:
@@ -281,9 +396,10 @@ def main():
     project_root = Path.cwd()
     data_path = project_root / "data" / "processed" / "bts.parquet"
 
-    # Treina sempre todos os modelos configurados; a escolha do melhor é feita no fim.
+    # Treina todos os modelos configurados (ou só os de TRAIN_MODELS); a escolha do
+    # melhor é feita no fim.
     models_config = load_models_config()
-    model_names = list(models_config["models"])
+    model_names = resolve_model_names(models_config, TRAIN_MODELS)
     print(f"Modelos a treinar: {', '.join(model_names)}")
 
     print(f"0. A ligar ao MLflow em {MLFLOW_TRACKING_URI}...")
@@ -319,6 +435,28 @@ def main():
     total_treino = len(X_train)
     X_train = X_train.sample(frac=TRAIN_FRACTION, random_state=RANDOM_STATE)
     y_train = y_train.loc[X_train.index]
+
+    # Dados do retreino (#65): todo o período (treino + teste), amostrado com REFIT_FRACTION.
+    # Só no split temporal; o run de comparação aleatória não regista modelos.
+    if not COMPARE_RANDOM_SPLIT:
+        # Com 100% usa o próprio df, para não duplicar 13M linhas em memória
+        refit_df = (
+            df
+            if REFIT_FRACTION == 1
+            else df.sample(frac=REFIT_FRACTION, random_state=RANDOM_STATE)
+        )
+        X_refit = refit_df[input_features]
+        y_refit = refit_df["DELAY_CLASS"]
+        refit_params = {
+            "random_state": RANDOM_STATE,
+            "refit_fraction": REFIT_FRACTION,
+            "n_refit_before_sampling": len(df),
+            "n_refit": len(refit_df),
+            "refit_start_date": refit_df["FL_DATE"].min(),
+            "refit_end_date": refit_df["FL_DATE"].max(),
+            "data_path": str(data_path.relative_to(project_root)),
+        }
+        del refit_df
 
     del df, train_df, test_df
     print(
@@ -424,12 +562,31 @@ def main():
             print("Run de comparação aleatória concluído e registado no MLflow.")
             return
 
-        print(f"\n5. A registar '{best_row['model']}' no Model Registry...")
-        model_version = mlflow.register_model(
-            best_row["model_uri"], MLFLOW_REGISTERED_MODEL
+        print(
+            f"\n5. A retreinar '{best_row['model']}' com todos os dados "
+            f"({REFIT_FRACTION:.0%} de {refit_params['n_refit_before_sampling']} voos)..."
         )
+        refit = refit_and_log_model(
+            best_row,
+            get_model_params(models_config, best_row["model"]),
+            X_refit,
+            y_refit,
+            refit_params,
+            lineage,
+        )
+        mlflow.set_tag("refit_run_id", refit["run_id"])
 
-        print(f"6. A comparar com o champion atual ({SELECTION_METRIC})...")
+        print("6. A registar o modelo retreinado no Model Registry...")
+        model_version = mlflow.register_model(
+            refit["model_uri"],
+            MLFLOW_REGISTERED_MODEL,
+            tags=version_tags(
+                best_row, refit, refit_params, parent_run.info.run_id, lineage
+            ),
+        )
+        set_staging(MLFLOW_REGISTERED_MODEL, model_version.version)
+
+        print(f"7. A comparar com o champion atual ({SELECTION_METRIC})...")
         is_champion = promote_if_better(
             MLFLOW_REGISTERED_MODEL,
             model_version.version,
@@ -438,13 +595,14 @@ def main():
         )
 
         metrics_path = project_root / "outputs" / "metrics.json"
-        print(f"7. A guardar as métricas em: {metrics_path}")
+        print(f"8. A guardar as métricas em: {metrics_path}")
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
         with open(metrics_path, "w") as f:
             json.dump(
                 {
                     "parent_run_id": parent_run.info.run_id,
-                    "run_id": best_row["run_id"],
+                    "selection_run_id": best_row["run_id"],
+                    "refit_run_id": refit["run_id"],
                     "best_model": best_row["model"],
                     "model_version": model_version.version,
                     "test_macro_f1": best_row[SELECTION_METRIC],
