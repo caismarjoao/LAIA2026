@@ -10,6 +10,8 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      # Parâmetros das features, do lookup e dos modelos (#67)
+      - "configs/**"
       - "requirements-*.txt"
       - "docker/Dockerfile.training"
       - ".github/workflows/train.yml"
@@ -45,6 +47,21 @@ jobs:
           docker run --rm \
             -v /home/admin/data:/app/data \
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
+
+      # Lookup store da API (#61, #67): as features de outros voos são calculadas
+      # na inferência a partir do download BTS (data/raw/bts/2024..2026), com o
+      # mesmo código e a mesma config deste commit. Só reconstrói se os ficheiros
+      # ou os parâmetros mudaram (~1-2 min; senão ~segundos). A API lê
+      # ~/lookup/store; sem dados na janela, o pipeline do modelo imputa a
+      # mediana do treino, como no treino (não há fallback.json).
+      - name: Lookup store
+        run: |
+          mkdir -p /home/admin/lookup
+          docker run --rm \
+            -v /home/admin/data:/app/data:ro \
+            -v /home/admin/lookup:/app/lookup \
+            flight-train:${{ github.sha }} python -m src.inference.lookup refresh \
+              --raw /app/data/raw/bts --out /app/lookup/store
 
       # Fluxo completo: os 3 modelos de configs/models.yaml comparados com
       # TRAIN_FRACTION e o vencedor retreinado com 100% dos dados (treino + teste).

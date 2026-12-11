@@ -5,14 +5,17 @@ import re
 import sqlite3
 
 import numpy as np
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
 import src.inference.api as api_module
+from src.data.calendar_features import derive_calendar_features
+from src.data.load_data import load_config
+from src.inference import lookup as lookup_module
 from src.inference.contract import assert_model_contract
 from src.inference.schemas import LEGACY_MODEL_FEATURES, MODEL_FEATURES
-from src.data.calendar_features import derive_calendar_features
 
 # A raw BTS record as the evaluator would send it: original column names,
 # FL_DATE instead of our derived calendar columns, plus columns we do not use.
@@ -723,3 +726,166 @@ def test_failed_label_storage_is_counted(client, monkeypatch):
     assert (
         metric("labels_deliveries_total", status="failed", mode="sandbox") == before + 1
     )
+
+
+# ---------- Features from other flights: lookup store (#67) ----------
+
+LOOKUP_FEATURES = lookup_module.LOOKUP_FEATURES
+
+
+class LookupModel(FakeModel):
+    """A model trained with the features from other flights (#54, #55)."""
+
+    feature_names_in_ = np.array([*MODEL_FEATURES, *LOOKUP_FEATURES])
+
+
+def raw_flight(tail, origin, dest, dep, arr, arr_delay, number):
+    """One BTS row of 2024-03-01 (times HHMM) as in the download."""
+    return {
+        "FL_DATE": "2024-03-01",
+        "OP_UNIQUE_CARRIER": "AA",
+        "OP_CARRIER_FL_NUM": number,
+        "TAIL_NUM": tail,
+        "ORIGIN_AIRPORT_ID": origin,
+        "DEST_AIRPORT_ID": dest,
+        "CRS_DEP_TIME": dep,
+        "CRS_ARR_TIME": arr,
+        "CRS_ELAPSED_TIME": (arr // 100 * 60 + arr % 100)
+        - (dep // 100 * 60 + dep % 100),
+        "ARR_DELAY": arr_delay,
+        "DEP_DELAY": arr_delay,
+        "TAXI_OUT": 15.0,
+        "ARR_DELAY_NEW": max(arr_delay, 0.0),
+        "DISTANCE": 500.0,
+        "CANCELLED": 0,
+        "DIVERTED": 0,
+    }
+
+
+# The flight being predicted: N1 from 10002 at 13:00, so the cutoff is 12:00.
+LOOKUP_INSTANCE = {
+    **INSTANCE,
+    "FL_DATE": "2024-03-01",
+    "TAIL_NUM": "N1",
+    "OP_CARRIER_FL_NUM": 300,
+    "ORIGIN_AIRPORT_ID": 10002,
+    "DEST_AIRPORT_ID": 10003,
+    "CRS_DEP_TIME": 1300,
+}
+
+
+@pytest.fixture
+def lookup_store(tmp_path, monkeypatch):
+    """A real store, built like on the VM, with the production config."""
+    rows = [
+        # N1's previous leg: lands at 10002 at 10:10 (09:30 + 40 min), before the cutoff.
+        raw_flight("N1", 10001, 10002, 800, 930, 40.0, 100),
+        # Lands at 10002 after the cutoff (12:30 + 5 h): must not be used.
+        raw_flight("N2", 10001, 10002, 1100, 1230, 300.0, 200),
+        # The predicted flight itself is in the download (#89): never its outcome.
+        raw_flight("N1", 10002, 10003, 1300, 1430, 500.0, 300),
+    ]
+    raw = tmp_path / "raw" / "2024"
+    raw.mkdir(parents=True)
+    pd.DataFrame(rows).to_csv(raw / "2024_03.csv", index=False)
+    config = dict(load_config(lookup_module.DEFAULT_CONFIG))
+    lookup_module.build_store(tmp_path / "raw", tmp_path / "store", config)
+    # Training means: the API must NOT use them (the pipeline imputes medians).
+    (tmp_path / "store" / "fallback.json").write_text('{"ORIGIN_DEP_DELAY_MEAN": 7.0}')
+    monkeypatch.setenv("LOOKUP_STORE_PATH", str(tmp_path / "store"))
+    monkeypatch.delenv("LOOKUP_HISTORY", raising=False)
+    return tmp_path / "store"
+
+
+def serve(monkeypatch, model):
+    monkeypatch.setattr(
+        api_module,
+        "load_registered_model",
+        lambda: (model, {"name": "test-model", "alias": "champion", "version": "2"}),
+    )
+    return TestClient(api_module.app)
+
+
+def test_contract_accepts_lookup_features_and_returns_them():
+    class SomeLookup(FakeModel):
+        feature_names_in_ = [*MODEL_FEATURES, "PREV_ARR_DELAY", "PREV_LEG_STATUS"]
+
+    class LegacyLookup(FakeModel):
+        feature_names_in_ = [*LEGACY_MODEL_FEATURES, "ORIGIN_ARR_COUNT"]
+
+    assert assert_model_contract(FakeModel()) == []
+    assert assert_model_contract(SomeLookup()) == ["PREV_ARR_DELAY", "PREV_LEG_STATUS"]
+    assert assert_model_contract(LegacyLookup()) == ["ORIGIN_ARR_COUNT"]
+
+
+def test_contract_still_rejects_unknown_features_next_to_lookup_ones():
+    class WrongModel(FakeModel):
+        feature_names_in_ = [*MODEL_FEATURES, "PREV_ARR_DELAY", "CRS_ARR_TIME"]
+
+    with pytest.raises(RuntimeError, match="mismatch"):
+        assert_model_contract(WrongModel())
+
+
+def test_model_with_lookup_features_does_not_start_without_the_store(monkeypatch):
+    monkeypatch.delenv("LOOKUP_STORE_PATH", raising=False)
+    with pytest.raises(RuntimeError, match="no lookup store"):
+        with serve(monkeypatch, LookupModel()):
+            pass
+
+
+def test_model_with_lookup_features_needs_every_one_in_the_store(
+    monkeypatch, lookup_store
+):
+    class Partial:
+        feature_names = ["PREV_ARR_DELAY"]
+
+    monkeypatch.setattr(api_module.FlightLookup, "from_env", lambda: Partial())
+    with pytest.raises(RuntimeError, match="does not compute"):
+        with serve(monkeypatch, LookupModel()):
+            pass
+
+
+def test_lookup_features_come_from_the_store_not_from_the_request(
+    monkeypatch, lookup_store, log_path
+):
+    model = LookupModel()
+    # A client cannot inject a value: the request schema drops these fields.
+    sent = {**LOOKUP_INSTANCE, "PREV_ARR_DELAY": 999.0, "ORIGIN_ARR_COUNT": 99}
+    before = metric("lookup_duration_seconds_count")
+    with serve(monkeypatch, model) as lookup_client:
+        response = classify(lookup_client, sent)
+        health = lookup_client.get("/health").json()
+
+    assert response.status_code == 200, response.text
+    X = model.last_X
+    assert list(X.columns) == [*MODEL_FEATURES, *LOOKUP_FEATURES]
+    row = X.iloc[0]
+    assert row["PREV_LEG_STATUS"] == 1  # the previous leg has arrived
+    assert row["PREV_ARR_DELAY"] == 40.0  # not 999 (request) nor 500 (own outcome)
+    assert row["ORIGIN_ARR_COUNT"] == 1  # N2 lands after the cutoff
+    assert row["ORIGIN_ARR_DELAY_MEAN"] == 40.0
+    # No data in the window: NaN as in training, not the fallback mean (7.0).
+    assert row["ORIGIN_DEP_COUNT"] == 0 and np.isnan(row["ORIGIN_DEP_DELAY_MEAN"])
+    # Same dtypes as the processed training Parquet.
+    assert X["PREV_LEG_STATUS"].dtype == "int8"
+    assert X["ORIGIN_ARR_COUNT"].dtype == "int32"
+    assert X["PREV_ARR_DELAY"].dtype == "float64"
+
+    assert health["lookup"]["history"] == "same_day"
+    assert health["lookup"]["first_date"] == "2024-03-01"
+    assert metric("lookup_duration_seconds_count") == before + 1
+
+    features_text = logged_rows(log_path)[0]["features_json"]
+    assert "NaN" not in features_text  # valid JSON: missing values are null
+    features = json.loads(features_text)
+    assert features["PREV_ARR_DELAY"] == 40.0 and features["PREV_LEG_STATUS"] == 1
+    assert features["ORIGIN_DEP_DELAY_MEAN"] is None
+
+
+def test_model_without_lookup_features_does_not_open_the_store(
+    monkeypatch, model, lookup_store
+):
+    with serve(monkeypatch, model) as base_client:
+        assert classify(base_client, LOOKUP_INSTANCE).status_code == 200
+        assert base_client.get("/health").json()["lookup"] is None
+    assert list(model.last_X.columns) == MODEL_FEATURES

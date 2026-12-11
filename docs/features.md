@@ -43,7 +43,7 @@ A chegada do voo anterior e a partida atual acontecem **no mesmo aeroporto**, lo
 O ganho depende muito do momento da previsão: o valor de `lead_minutes` tem de corresponder ao momento em que o leaderboard pede as previsões (#89). Com `lead 0` a previsão é feita à hora da partida, quando "o avião ainda não chegou" já é praticamente o atraso a acontecer (98,9% atrasam) – só é legítimo se a previsão for mesmo feita nesse instante, por isso não é o valor de referência.
 
 ### Inferência
-O modelo de produção **ainda não usa estas colunas**: a API não as recebe e precisa do serviço de lookup (#61) para as calcular a partir do download BTS, com a mesma função `add_previous_leg_features` e o mesmo `lead_minutes`.
+A API não recebe estas colunas: calcula-as com o lookup (#61, #67) a partir do download BTS, com a mesma função `add_previous_leg_features` e o mesmo `lead_minutes` (ver [Inferência com o lookup](#inferência-com-o-lookup-issue-67)). Só entram em produção quando um modelo treinado com elas for promovido.
 
 
 ## Aeroporto de origem: chegadas recentes (Issue #54)
@@ -80,7 +80,7 @@ Para cada voo, as **chegadas ao seu `ORIGIN` que já aterraram** na janela `[cut
 A origem acrescenta +0.016 por cima do avião: as duas features são complementares.
 
 ### Inferência
-Tal como o #55, precisa do lookup (#61) para ter as chegadas recentes do download BTS, com a mesma função e o mesmo `lead_minutes`.
+Tal como o #55, calculada pela API com o lookup (#61, #67), com a mesma função e o mesmo `lead_minutes`.
 
 
 ## Aeroporto de origem: partidas recentes (Issue #54, versão com partidas)
@@ -122,7 +122,7 @@ Para cada voo, as **outras partidas do seu `ORIGIN` que já descolaram** na jane
 Sozinhas, as partidas valem quase o mesmo que as chegadas, mas acrescentam pouco por cima delas (+0.004) e por cima de avião + chegadas (**+0.003**; recall da classe 1 0.387 → 0.399). Medem sobretudo o mesmo atraso no aeroporto. O ganho está acima do ruído entre execuções (macro-F1 base 0.3836–0.3842), mas é marginal: só compensa juntá-las ao modelo de produção se o lookup (#61) as puder calcular sem custo extra.
 
 ### Inferência
-Como as outras features de outros voos, precisa do lookup (#61) com a mesma função e o mesmo `lead_minutes`; o modelo de produção ainda não a usa. Para o tráfego `live`, só tem valor se houver partidas do mesmo dia com `DEP_DELAY`/`TAXI_OUT` conhecidos no momento da previsão – ver #89.
+Como as outras features de outros voos, calculada pela API com o lookup (#61, #67), com a mesma função e o mesmo `lead_minutes`.
 
 ## Prova automática anti-leakage (Issue #68)
 
@@ -162,22 +162,63 @@ As regras do leaderboard proíbem consultar os resultados reais dos voos avaliad
 
 ### Evidência
 
-| Tráfego | Datas dos voos | No download (2024-01-01 → 2026-09-30)? | Fonte |
-|---|---|---|---|
-| `sandbox` | amostra fixa de **janeiro de 2024**, repetida a cada 5 min | **Sim**: os mesmos voos estão nos ficheiros de 2024 | página do leaderboard e #94 |
-| `live` | voos **atuais**: as labels chegam "no dia a seguir à data do último voo do pedido" | **Não**: são posteriores ao último mês publicado (setembro de 2026) | página do leaderboard e [`API_CONTRACT.md`](../src/inference/API_CONTRACT.md) |
+`src/inference/eval_flights.py` procura cada voo registado no `/classify` (por modo) no store do lookup, pela chave `(FL_DATE, companhia, nº de voo, ORIGIN, CRS_DEP_TIME)`. Resultado com o registo de predições da VM (exportado a 11/12/2026) e o store de 2024-01-01 → 2026-09-30:
 
-A verificação com os pedidos realmente registados faz-se com `src/inference/eval_flights.py`, que procura cada voo registado (por modo) no store do lookup pela chave `(FL_DATE, companhia, nº de voo, ORIGIN, CRS_DEP_TIME)`. Na VM, com o store copiado:
+| Tráfego | Voos | Datas dos voos | Encontrados no download |
+|---|---|---|---|
+| `sandbox` | 1 000 | 2024-01-31 (a mesma amostra, repetida) | **100%** |
+| `live` | 16 000 | 2024-02-29 e 2024-03-01 | **100%** |
+| `smoke` (#76) | 3 | 2026-01-15 (voos sintéticos) | 0% |
+
+Os voos `live` **não são atuais**: o leaderboard repete o ano de 2024 em tempo simulado. Envia blocos de 1 000 voos por ordem de partida (cerca de 1 h de partidas por bloco), a cada 30–90 min, e as labels chegam depois do último voo do dia. Ou seja, os dois tráfegos estão no download.
 
 ```bash
-docker exec flight-delay-inference python -m src.inference.eval_flights \
-  --db /app/logs/predictions.db --store /app/lookup --out /app/logs/eval_flights.json
+python -m src.inference.eval_flights --db predictions_export.db --store data/lookup --out eval_flights.json
 ```
 
-Numa simulação com o store real (5000 voos de janeiro de 2024 como `sandbox`, 1000 voos de 10/12/2026 como `live`), o script encontra **100%** dos voos do sandbox no download e **0%** dos `live`.
+Com os voos no download, as duas regras do lookup dão isto (pedido `live` real de 2024-03-01, partidas 12:43–13:35, % de voos com valor):
+
+| Feature | `previous_days` | `same_day` |
+|---|---|---|
+| voo anterior do avião | 12% | 98% |
+| chegadas recentes à origem | 5% | 98% |
+| partidas recentes da origem | 2% | 97% |
+
+Com `previous_days` as features ficam quase vazias (e os poucos valores são enviesados: só aparecem voos do dia anterior com atrasos enormes).
 
 ### Decisão
 
-1. **O lookup usa `history: previous_days` por defeito**: só resultados de dias **anteriores** a `FL_DATE`. É seguro em qualquer modo. No sandbox, os outros voos do mesmo dia também são voos de avaliação. Os voos do próprio pedido são sempre retirados do histórico.
-2. **O modelo de produção não usa as features de outros voos (#54, #55).** Para os voos `live`, o download não tem nenhum voo do mesmo dia: o lookup devolveria só o fallback (médias de 2022–23 e contagens a 0). No treino, essas features vêm de janelas do **próprio dia** (96% dos voos têm voo anterior). Servir o modelo com valores que nunca viu no treino seria um desvio treino/inferência garantido. Assim, a regra é a mesma no treino e na inferência: as features não entram em nenhum dos dois.
-3. **Para as usar no futuro**, teriam de ser features de **dias anteriores** (por exemplo, o atraso médio de ontem no aeroporto de origem), calculadas da mesma forma no treino (a partir do download) e na inferência (a partir dos resultados `live` que chegam ao `/labels` no dia seguinte). O lookup já suporta esta regra (`previous_days`).
+1. **O professor autorizou, na defesa do projeto, usar os voos anteriores ao voo a prever.** O lookup usa `history: same_day` (`configs/datasets/bts_flights_config.yaml`), a mesma regra das features do treino:
+   - só resultados conhecidos antes do corte `CRS_DEP_TIME − lead_minutes` (60 min), calculado **voo a voo** (o pedido do leaderboard não define um "agora");
+   - **nunca o próprio voo**: a sua linha do download é retirada do histórico (só o horário programado é usado, nunca o resultado);
+   - os outros voos do mesmo pedido também não contribuem com resultados: partem todos depois do corte uns dos outros (blocos de ~1 h de partidas).
+2. A regra é a mesma no treino (2022–2023) e na inferência, com as mesmas funções (ver a secção seguinte).
+3. `previous_days` continua disponível (`LOOKUP_HISTORY=previous_days` no contentor), mas não é usado.
+
+## Inferência com o lookup (Issue #67)
+
+Quando o modelo servido tem features de outros voos (`feature_names_in_`), a API calcula-as em cada `/classify` a partir dos 8 campos do pedido; o cliente nunca as pode enviar (o schema descarta-as).
+
+- **Store na VM:** `~/lookup/store`, montado só de leitura no contentor. O workflow Train constrói-o com `python -m src.inference.lookup refresh` (mesma imagem, código e config do treino), a partir de `~/data/raw/bts/2024..2026`. Só reconstrói se os ficheiros ou os parâmetros mudarem (~1–2 min; senão ~segundos), e troca o store com dois `rename`, sem a API ler um store a meio.
+- **Sem dados na janela:** as contagens e `PREV_LEG_STATUS` ficam a 0 e as restantes features ficam `NaN`, como nos dados de treino processados, e o pipeline do modelo imputa a **mediana** do treino, exatamente como no treino. A API não usa as médias do `fallback.json`, que seriam outro valor.
+- **Arranque:** se o modelo usa estas features e não há store, a API **não arranca** (o health check do deploy falha e o CD faz rollback). Um modelo sem estas features nunca abre o store.
+- **Observabilidade:** `/health` mostra a regra e as datas do store; `lookup_duration_seconds` e `lookup_missing_days_total` (dias pedidos fora do store, por exemplo se o leaderboard passar de setembro de 2026) no `/metrics`; o registo de predições guarda os valores calculados em `features_json`.
+
+### Prova: igual ao treino em pedidos reais
+
+Para cada pedido real registado na VM, compara-se o que a API calcula com o que o pré-processamento do treino (`add_other_flight_features`) calcula para os mesmos voos, nos mesmos dados (os voos do pedido sem resultado):
+
+| Pedidos | Voos | Diferentes |
+|---|---|---|
+| `live` (16 pedidos) | 16 000 | **0** |
+| `sandbox` (2 pedidos) | 2 000 | **0** |
+
+Com o código do #61 eram 91 voos diferentes (e todos os voos sem dados ficavam com a média). A comparação encontrou três problemas, corrigidos e com testes (`tests/test_lookup.py`):
+
+| Problema | Voos afetados (16 000 `live`) | Correção |
+|---|---|---|
+| O mesmo avião duas vezes no pedido: o voo anterior, também no pedido, não tinha hora de chegada programada | 83 | os voos do pedido usam o horário programado da sua linha no store (nunca o resultado) |
+| Linha de data (#68): um voo para GUM/SPN pode ter data local de dois dias antes; um voo de GUM/SPN, a data do dia seguinte | 1 + 7 (partidas de GUM e de HNL) | lê também esses dias, só para voos de/para GUM e SPN |
+| Janelas sem dados preenchidas com as médias de 2022–23 em vez da mediana do pipeline | todos os voos sem dados | a API passa `NaN` e o pipeline imputa como no treino |
+
+O modelo de produção só passa a usar estas features quando for treinado com elas e promovido (`build_pipeline` com as colunas extra, hoje só no `compare_features.py`).

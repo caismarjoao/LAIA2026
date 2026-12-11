@@ -60,6 +60,12 @@ both are optional (see [Request id](#request-id)).
   (`LEGACY_MODEL_FEATURES`). The model then uses exactly its own
   `feature_names_in_`, so post-departure fields such as `DEP_DELAY` or
   `ARR_DELAY` can never reach it, even if sent.
+- **Features from other flights** (previous leg of the aircraft, recent arrivals
+  and departures at the origin, #54/#55) are never read from the request. If the
+  model uses them, the API computes them from the BTS download with the same
+  functions as training, using only flights whose outcome was known one hour
+  before each flight's `CRS_DEP_TIME`, never the flight itself
+  ([`lookup.py`](lookup.py), [`docs/features.md`](../../docs/features.md#inferência-com-o-lookup-issue-67)).
 - **Unseen categorical values** (new carrier, airport or tail number) are accepted;
   the encoders handle them (`handle_unknown`).
 - **Missing values** (absent key, `null` or `""`) are imputed by the trained pipeline.
@@ -100,7 +106,10 @@ The API loads the model with alias `champion` from the MLflow Model Registry
 ([`contract.py`](contract.py)) if:
 
 - the model's features differ from `MODEL_FEATURES` (or, for a champion trained
-  before #51, from `LEGACY_MODEL_FEATURES`);
+  before #51, from `LEGACY_MODEL_FEATURES`), apart from features from other
+  flights;
+- the model uses features from other flights and there is no lookup store
+  (`LOOKUP_STORE_PATH`), or the store does not compute one of them;
 - the model uses post-departure / target fields;
 - the model has a class without a category name.
 
@@ -187,7 +196,7 @@ raw value stays in `outcome_json`) instead of rejecting the whole delivery.
 
 ## Other endpoints
 
-- `GET /health` → `{"status": "ok", "model": {"name", "alias", "version"}}`
+- `GET /health` → `{"status": "ok", "model": {"name", "alias", "version"}, "lookup": null | {"history", "lead_minutes", "first_date", "last_date"}}`
 - `GET /features` → features expected by the loaded model
 - `GET /metrics` → Prometheus metrics (text format), described below
 

@@ -23,25 +23,32 @@ Rules:
   and never the flight itself: its own row is removed from the history by
   (FL_DATE, carrier, flight number, ORIGIN, CRS_DEP_TIME), which matters when the
   flight is part of the download (Issue #89).
-- history="previous_days" (default, decision of #89) only uses outcomes dated
-  before FL_DATE: the sandbox flights (January 2024) are in the download, and
-  the other flights of their day are evaluation flights too.
-  history="same_day" uses the days FL_DATE-1 and FL_DATE, as the training
-  features do; only safe for flights outside the download (src/inference/eval_flights.py).
+- history="same_day" (configs/datasets/bts_flights_config.yaml) uses the days
+  FL_DATE-1 and FL_DATE, as the training features do. The leaderboard's flights
+  are in the download (src/inference/eval_flights.py, #89); using the outcomes
+  of the flights before the one being predicted was allowed by the professor at
+  the project defense.
+  history="previous_days" (the code default) only uses outcomes dated before
+  FL_DATE; the features then lose most of their value (see docs/features.md).
 - No data (date outside the download, unknown airport or tail number, missing
   fields) never fails: counts and PREV_LEG_STATUS are 0, the other features are
-  filled with the training means from fallback.json (or NaN, which the model
-  pipeline imputes).
+  NaN, as in the processed training data, and the model pipeline imputes them
+  as in training (the API). `features(..., fill_means=True)` fills them with the
+  training means of fallback.json instead.
 
-The flights being predicted have no CRS_ARR_TIME/CRS_ELAPSED_TIME (not in the
-API). If two flights of the same aircraft are in the same batch, the earlier one
-has no scheduled arrival, so the later one gets PREV_LEG_STATUS=2 with missing
-delay values instead of a real previous leg.
+The API does not send CRS_ARR_TIME/CRS_ELAPSED_TIME, so a flight being predicted
+takes its schedule (never its outcome) from its own row in the store, if there
+is one. A flight of the same batch is then the not-yet-arrived previous leg of a
+later flight of the same aircraft, exactly as in training.
 
 CLI:
   python -m src.inference.lookup build --raw data/raw/bts --out data/lookup
   python -m src.inference.lookup fallback --store data/lookup --training data/processed/bts.parquet
   python -m src.inference.lookup benchmark --store data/lookup --batch 1000
+  # build + fallback only when the source files or the parameters changed
+  # (the Train workflow runs this on the VM, see .github/workflows/train.yml):
+  python -m src.inference.lookup refresh --raw data/raw/bts --out data/lookup \\
+      --training data/processed/bts.parquet
 """
 
 import argparse
@@ -49,7 +56,6 @@ import json
 import logging
 import math
 import os
-import resource
 import shutil
 import sys
 import time
@@ -62,6 +68,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from src.data.clean_data import clean_data
+from src.data.flight_times import WEST_OF_DATE_LINE
 from src.data.load_data import load_config
 from src.data.origin_delay_features import (
     ORIGIN_DELAY_FEATURES,
@@ -92,6 +99,17 @@ SECTIONS = {
 }
 # Features that mean "no data" with 0 (never filled with a training mean).
 COUNT_FEATURES = {"ORIGIN_ARR_COUNT", "ORIGIN_DEP_COUNT", PREVIOUS_LEG_STATUS}
+# Every feature the store can compute, and its type in the processed training
+# Parquet (PREV_LEG_STATUS is one-hot encoded as text: 1 must stay "1", not "1.0").
+LOOKUP_FEATURES = [c for _, columns in SECTIONS.values() for c in columns]
+FEATURE_DTYPES = {
+    name: (
+        "int8"
+        if name == PREVIOUS_LEG_STATUS
+        else "int32" if name in COUNT_FEATURES else "float64"
+    )
+    for name in LOOKUP_FEATURES
+}
 
 IDENTITY = [
     "FL_DATE",
@@ -100,6 +118,8 @@ IDENTITY = [
     "ORIGIN_AIRPORT_ID",
     "CRS_DEP_TIME",
 ]
+# Schedule of a flight: known in advance, never an outcome.
+SCHEDULE = ["CRS_ARR_TIME", "CRS_ELAPSED_TIME"]
 STORE_COLUMNS = IDENTITY + [
     "TAIL_NUM",
     "DEST_AIRPORT_ID",
@@ -176,6 +196,16 @@ class FlightLookup:
         )
         self.lookback_days = max(1, math.ceil(hours / 24))
         self.last_stats: dict = {}
+        self.manifest: dict = {}
+
+    def describe(self) -> dict:
+        """What /health shows: the rule and the dates the store covers."""
+        return {
+            "history": self.history,
+            "lead_minutes": self.lead_minutes,
+            "first_date": self.manifest.get("first_date"),
+            "last_date": self.manifest.get("last_date"),
+        }
 
     @classmethod
     def open(cls, store: str | Path, history: str | None = None) -> "FlightLookup":
@@ -186,13 +216,15 @@ class FlightLookup:
         fallback = (
             json.loads(fallback_path.read_text()) if fallback_path.exists() else None
         )
-        return cls(
+        lookup = cls(
             store,
             lead_minutes=manifest["lead_minutes"],
             params=manifest["params"],
             history=history or manifest.get("history", "previous_days"),
             fallback=fallback,
         )
+        lookup.manifest = manifest
+        return lookup
 
     @classmethod
     def from_env(cls) -> "FlightLookup | None":
@@ -208,8 +240,16 @@ class FlightLookup:
 
     # ---------- query ----------
 
-    def features(self, flights: pd.DataFrame | list[dict]) -> pd.DataFrame:
-        """Feature columns for each flight, in the same order as the input."""
+    def features(
+        self, flights: pd.DataFrame | list[dict], fill_means: bool = True
+    ) -> pd.DataFrame:
+        """Feature columns for each flight, in the same order as the input.
+
+        fill_means=False leaves the windows without data as NaN, as in the
+        processed training data, so the model pipeline imputes them exactly as
+        in training (the API does this; fallback.json holds means, not the
+        pipeline's medians).
+        """
         started = time.perf_counter()
         query = _prepare_query(flights)
         result = {name: np.full(len(query), np.nan) for name in self.feature_names}
@@ -218,7 +258,10 @@ class FlightLookup:
         stats = {"flights": len(query), "usable": int(usable.sum())}
 
         if usable.any():
-            history, missing_days = self._read_history(dates[usable], query[usable])
+            history, own, missing_days = self._read_history(
+                dates[usable], query[usable]
+            )
+            query = _with_schedule(query, own)
             stats.update(history_rows=len(history), days_missing=missing_days)
             positions = np.flatnonzero(usable)
             if self.history == "same_day":
@@ -232,7 +275,7 @@ class FlightLookup:
                     before = history[(history_dates < day).to_numpy()]
                     self._store(result, rows, self._compute(before, query.iloc[rows]))
 
-        result = self._fill_fallback(pd.DataFrame(result))
+        result = self._fill_fallback(pd.DataFrame(result), fill_means)
         stats["ms"] = round((time.perf_counter() - started) * 1000, 1)
         self.last_stats = stats
         return result
@@ -242,12 +285,11 @@ class FlightLookup:
         for name, values in result.items():
             values[rows] = computed[name].to_numpy(dtype="float64")
 
-    def _fill_fallback(self, result: pd.DataFrame) -> pd.DataFrame:
+    def _fill_fallback(self, result: pd.DataFrame, fill_means: bool) -> pd.DataFrame:
         for name in COUNT_FEATURES & set(result):
             # Flights without data count 0 / status 0 ("no previous flight").
-            result[name] = result[name].fillna(0)
-            result[name] = result[name].astype("int8" if "STATUS" in name else "int32")
-        for name, value in self.fallback.items():
+            result[name] = result[name].fillna(0).astype(FEATURE_DTYPES[name])
+        for name, value in self.fallback.items() if fill_means else ():
             if name in result and name not in COUNT_FEATURES:
                 result[name] = result[name].fillna(value)
         return result
@@ -263,11 +305,20 @@ class FlightLookup:
         return out.reset_index(drop=True)
 
     def _read_history(self, dates: pd.Series, query: pd.DataFrame):
-        """Rows of the needed days that can matter to the flights, minus the flights themselves."""
-        days = set()
+        """Rows of the needed days that can matter to the flights.
+
+        Returns the history without the flights themselves, their own rows (for
+        their schedule only) and the number of needed days missing in the store.
+        """
+        days, before, after = set(), set(), set()
         for day in dates.unique():
             first = day - pd.Timedelta(days=self.lookback_days)
             days.update(pd.date_range(first, day).strftime("%Y-%m-%d"))
+            # Date line (#68): a flight landing at GUM/SPN can be dated one day
+            # earlier, and one leaving them one day later, than the local day
+            # it matters on. Those extra days are read only for such flights.
+            before.add(f"{first - pd.Timedelta(days=1):%Y-%m-%d}")
+            after.add(f"{day + pd.Timedelta(days=1):%Y-%m-%d}")
         origins = pd.to_numeric(query["ORIGIN_AIRPORT_ID"]).dropna().unique().tolist()
         tails = query["TAIL_NUM"].dropna().unique().tolist()
         # OR of three conditions: arrivals/departures at the origins, same aircraft.
@@ -276,21 +327,60 @@ class FlightLookup:
             [("ORIGIN_AIRPORT_ID", "in", origins)],
             [("TAIL_NUM", "in", tails)],
         ]
+        west = list(WEST_OF_DATE_LINE)
+        reads = [(day, filters) for day in days]
+        reads += [
+            (day, [f + [("DEST_AIRPORT_ID", "in", west)] for f in filters])
+            for day in before - days
+        ]
+        reads += [
+            (day, [f + [("ORIGIN_AIRPORT_ID", "in", west)] for f in filters])
+            for day in after - days
+        ]
         tables, missing = [], 0
-        for day in sorted(days):
+        for day, day_filters in sorted(reads, key=lambda read: read[0]):
             files = sorted((self.store / f"FL_DATE={day}").glob("*.parquet"))
-            missing += not files
+            missing += day in days and not files
             tables += [
-                pq.read_table(f, columns=STORE_COLUMNS, filters=filters).cast(
+                pq.read_table(f, columns=STORE_COLUMNS, filters=day_filters).cast(
                     STORE_SCHEMA
                 )
                 for f in files
             ]
         if not tables:
-            return pd.DataFrame(columns=STORE_COLUMNS), missing
+            empty = pd.DataFrame(columns=STORE_COLUMNS)
+            return empty, empty, missing
         history = pa.concat_tables(tables).to_pandas()
         own = _identity_keys(history).isin(_identity_keys(query))
-        return history[~own].reset_index(drop=True), missing
+        return (
+            history[~own].reset_index(drop=True),
+            history[own].reset_index(drop=True),
+            missing,
+        )
+
+
+def _with_schedule(query: pd.DataFrame, own: pd.DataFrame) -> pd.DataFrame:
+    """The flights to predict with their scheduled arrival, from their own store row.
+
+    Schedule only, never the outcome. As in training, a flight of the batch then
+    counts as the not-yet-arrived previous leg of a later flight of the same
+    aircraft in the same batch (otherwise that leg would have no arrival time).
+    """
+    if own.empty:
+        return query
+    # Identity plus aircraft: two flights can share the identity (rare), not the tail.
+    schedule = own[SCHEDULE].set_axis(_flight_keys(own))
+    schedule = schedule[~schedule.index.duplicated()]
+    found = schedule.reindex(_flight_keys(query))
+    return query.assign(**{c: found[c].to_numpy() for c in SCHEDULE})
+
+
+def _flight_keys(df: pd.DataFrame) -> pd.MultiIndex:
+    keys = _identity_keys(df)
+    tail = df["TAIL_NUM"].astype("string").str.strip().str.upper().to_numpy()
+    return pd.MultiIndex.from_arrays(
+        [keys.get_level_values(i) for i in range(keys.nlevels)] + [tail]
+    )
 
 
 def _prepare_query(flights: pd.DataFrame | list[dict]) -> pd.DataFrame:
@@ -330,15 +420,8 @@ def lookup_settings(config: dict) -> dict:
     }
 
 
-def build_store(raw_dir: Path, out_dir: Path, config: dict) -> dict:
-    """Clean the lookup years exactly like training and write one folder per day.
-
-    Files are processed one at a time (a month each), so memory stays small.
-    """
-    settings = lookup_settings(config)
-    columns = config.get("source", {}).get("columns")
-    accepted = set(columns or []) | set((columns or {}).values())
-    years = {str(y) for y in settings["years"]}
+def _raw_files(raw_dir: Path, years) -> list[Path]:
+    years = {str(y) for y in years}
     files = sorted(
         f
         for year_dir in Path(raw_dir).iterdir()
@@ -347,6 +430,29 @@ def build_store(raw_dir: Path, out_dir: Path, config: dict) -> dict:
     )
     if not files:
         raise FileNotFoundError(f"No CSV files for years {sorted(years)} in {raw_dir}")
+    return files
+
+
+def _sources(files: list[Path]) -> list[list]:
+    """Name and size of each source file: a changed download changes this list."""
+    return [[f"{f.parent.name}/{f.name}", f.stat().st_size] for f in files]
+
+
+def build_store(
+    raw_dir: Path, out_dir: Path, config: dict, training: Path | None = None
+) -> dict:
+    """Clean the lookup years exactly like training and write one folder per day.
+
+    Files are processed one at a time (a month each), so memory stays small.
+    The store is written next to `out_dir` and swapped in at the end (with the
+    fallback means, if `training` is given), so a reader never sees half a store.
+    """
+    settings = lookup_settings(config)
+    columns = config.get("source", {}).get("columns")
+    accepted = set(columns or []) | set((columns or {}).values())
+    years = {str(y) for y in settings["years"]}
+    files = _raw_files(raw_dir, years)
+    out_dir = Path(out_dir)
 
     tmp = Path(str(out_dir) + ".tmp")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -386,11 +492,54 @@ def build_store(raw_dir: Path, out_dir: Path, config: dict) -> dict:
         "days": len(set(dates)),
         "first_date": f"{min(dates):%Y-%m-%d}",
         "last_date": f"{max(dates):%Y-%m-%d}",
+        "sources": _sources(files),
     }
     (tmp / MANIFEST).write_text(json.dumps(manifest, indent=2))
-    shutil.rmtree(out_dir, ignore_errors=True)
+    if training is not None:
+        build_fallback(tmp, training)
+    # Two renames instead of delete + rename: the store is missing only between
+    # them, not while the old one is deleted (the API reads it during a rebuild).
+    old = Path(str(out_dir) + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if out_dir.exists():
+        out_dir.rename(old)
     tmp.rename(out_dir)
+    shutil.rmtree(old, ignore_errors=True)
     return manifest
+
+
+def store_is_current(raw_dir: Path, out_dir: Path, config: dict) -> bool:
+    """True if `out_dir` was built from the same files with the same parameters."""
+    path = Path(out_dir) / MANIFEST
+    if not path.exists():
+        return False
+    manifest = json.loads(path.read_text())
+    settings = lookup_settings(config)
+    years = sorted(str(y) for y in settings["years"])
+    return (
+        manifest.get("lead_minutes") == settings["lead_minutes"]
+        and manifest.get("params") == settings["params"]
+        and manifest.get("history") == settings["history"]
+        and manifest.get("years") == years
+        and manifest.get("sources") == _sources(_raw_files(raw_dir, years))
+    )
+
+
+def refresh_store(
+    raw_dir: Path, out_dir: Path, config: dict, training: Path | None = None
+) -> str:
+    """Build the store only if needed; returns "unchanged", "fallback" or "rebuilt".
+
+    The download is fixed, so after the first build this is normally a no-op.
+    """
+    out_dir = Path(out_dir)
+    if store_is_current(raw_dir, out_dir, config):
+        if training is None or (out_dir / FALLBACK).exists():
+            return "unchanged"
+        build_fallback(out_dir, training)
+        return "fallback"
+    build_store(raw_dir, out_dir, config, training)
+    return "rebuilt"
 
 
 def build_fallback(store: Path, training: Path) -> dict:
@@ -435,6 +584,8 @@ def benchmark(store: Path, batch: int, runs: int, seed: int = 0) -> dict:
         lookup.features(sample)
         times.append(lookup.last_stats["ms"])
         history_rows.append(lookup.last_stats["history_rows"])
+    import resource  # Unix only: imported here so the API and tests run on Windows
+
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_mb = peak / (1024 * 1024 if sys.platform == "darwin" else 1024)
     return {
@@ -462,12 +613,25 @@ def main(argv=None):
     bench.add_argument("--store", default=DEFAULT_STORE)
     bench.add_argument("--batch", type=int, default=1000)
     bench.add_argument("--runs", type=int, default=10)
+    refresh = sub.add_parser(
+        "refresh", help="build + fallback only if the sources or parameters changed"
+    )
+    refresh.add_argument("--raw", default=DEFAULT_RAW)
+    refresh.add_argument("--out", default=DEFAULT_STORE)
+    refresh.add_argument("--config", default=DEFAULT_CONFIG)
+    refresh.add_argument("--training", help="processed training Parquet (fallback)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     if args.command == "build":
         manifest = build_store(args.raw, Path(args.out), dict(load_config(args.config)))
         print(json.dumps(manifest, indent=2))
+    elif args.command == "refresh":
+        config = dict(load_config(args.config))
+        status = refresh_store(args.raw, Path(args.out), config, args.training)
+        manifest = json.loads((Path(args.out) / MANIFEST).read_text())
+        manifest.pop("sources", None)
+        print(json.dumps({"status": status, **manifest}, indent=2))
     elif args.command == "fallback":
         print(json.dumps(build_fallback(args.store, args.training), indent=2))
     else:

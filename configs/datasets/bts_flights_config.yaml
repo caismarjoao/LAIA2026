@@ -93,16 +93,19 @@ prediction:
 
 # Issue #61: lookup store for inference (src/inference/lookup.py), built from these
 # year folders with the same cleaning and the feature parameters below.
-# history (#89): previous_days = only outcomes dated before FL_DATE; same_day =
-# the days FL_DATE-1 and FL_DATE, as the training features. The sandbox flights
-# (January 2024) are in the download, so only previous_days is safe for them;
-# live flights are after the download (see docs/features.md, #89).
+# history (#89): same_day = the days FL_DATE-1 and FL_DATE, only outcomes known
+# before CRS_DEP_TIME - lead_minutes and never the flight itself, exactly as the
+# training features; previous_days = only outcomes dated before FL_DATE.
+# The leaderboard's sandbox and live flights are in the download
+# (src/inference/eval_flights.py); using the flights before the one being
+# predicted was allowed by the professor at the project defense (docs/features.md).
+# The Train workflow rebuilds the store on the VM when this section changes.
 lookup:
   years:
     - 2024
     - 2025
     - 2026
-  history: previous_days
+  history: same_day
 
 # Issue #55: previous leg of the same aircraft at the origin airport.
 previous_leg:
