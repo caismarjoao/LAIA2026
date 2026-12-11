@@ -1,7 +1,9 @@
-"""Associar alias champion a uma versao do Model Registry.
+"""Aliases do Model Registry (Issue #65).
 
-Uso manual: python -m src.models.promote_model <versao>
-O train_model usa promote_if_better para promover automaticamente.
+  staging  -> a ultima versao registada pelo treino (set_staging)
+  champion -> a versao servida pela API; so muda se a nova for melhor (promote_if_better)
+
+Uso manual (ex.: rollback): python -m src.models.promote_model <versao>
 """
 
 import os
@@ -12,6 +14,7 @@ from mlflow.exceptions import MlflowException
 
 DEFAULT_MODEL_NAME = "flight-delay-classifier"
 CHAMPION_ALIAS = "champion"
+STAGING_ALIAS = "staging"
 
 
 def model_name():
@@ -27,13 +30,28 @@ def promote(name, version, client=None):
     print(f"Promovido: {name} versao {version} -> alias {CHAMPION_ALIAS}")
 
 
+def set_staging(name, version, client=None):
+    """Passa o alias staging para esta versao (a ultima treinada, melhor ou nao)."""
+    client = client or MlflowClient()
+    client.set_registered_model_alias(name=name, alias=STAGING_ALIAS, version=version)
+    print(f"Alias {STAGING_ALIAS}: {name} versao {version}")
+
+
 def champion_score(name, metric, client=None):
-    """Valor da metrica no run do champion atual, ou None se ainda nao houver champion."""
+    """Valor da metrica do champion atual, ou None se ainda nao houver champion.
+
+    Le primeiro a tag da versao: as versoes retreinadas (#65) guardam la a metrica
+    do run de selecao, porque o run de retreino nao tem metricas de teste. As
+    versoes antigas, registadas a partir do proprio run de selecao, nao tem a tag
+    e a metrica vem do run.
+    """
     client = client or MlflowClient()
     try:
         champion = client.get_model_version_by_alias(name, CHAMPION_ALIAS)
     except MlflowException:
         return None
+    if metric in (champion.tags or {}):
+        return float(champion.tags[metric])
     return client.get_run(champion.run_id).data.metrics.get(metric)
 
 

@@ -14,6 +14,7 @@ import yaml
 from prometheus_client import REGISTRY
 
 import src.inference.metrics  # noqa: F401  (registers the API metrics)
+from src.monitoring import drift_job, performance_job
 
 ROOT = Path(__file__).resolve().parents[1]
 MONITORING = ROOT / "deploy" / "monitoring"
@@ -59,6 +60,32 @@ def exported_metric_names():
     return names
 
 
+def monitoring_metric_names():
+    """Names src/monitoring/exporter.py serves (drift job + performance job)."""
+    report = {
+        "status": "ok",
+        "n": 1000,
+        "window_end": "2026-12-10T12:00:00+00:00",
+        "run_at": "2026-12-10T12:00:00+00:00",
+        "features": {
+            "DISTANCE": {
+                "status": "ok",
+                "psi": 0.01,
+                "ks_statistic": 0.02,
+                "unseen_share": 0.0,
+                "missing_share": 0.0,
+            }
+        },
+    }
+    names = {
+        line.split()[2]
+        for line in drift_job.render_metrics(report).splitlines()
+        if line.startswith("# TYPE")
+    }
+    names.update(performance_job.PREFIX + name for name in performance_job.HELP)
+    return names
+
+
 def panel_exprs(dashboard):
     for panel in dashboard["panels"]:
         for target in panel.get("targets", []):
@@ -75,6 +102,24 @@ def test_prometheus_scrapes_the_api_on_the_vm_port(compose):
     # Same port uvicorn binds in the compose command.
     assert "8080" in compose["services"]["inference"]["command"]
     assert job["static_configs"][0]["targets"] == ["127.0.0.1:8080"]
+
+
+def test_prometheus_scrapes_the_monitoring_exporter(compose):
+    config = load_yaml(MONITORING / "prometheus" / "prometheus.yml")
+    (job,) = [
+        j for j in config["scrape_configs"] if j["job_name"] == "monitoring-exporter"
+    ]
+    assert job["static_configs"][0]["targets"] == ["127.0.0.1:9108"]
+
+    service = compose["services"]["monitoring-exporter"]
+    command = service["command"]
+    assert command[:3] == ["python", "-m", "src.monitoring.exporter"]
+    assert "--host=127.0.0.1" in command and "--port=9108" in command
+    assert "--db=/app/logs/predictions.db" in command
+    # Same image and prediction log as the API.
+    assert service["image"] == compose["services"]["inference"]["image"]
+    assert mounts(service)["/app/logs"] == "prediction_logs"
+    assert service["network_mode"] == "host"
 
 
 def test_prometheus_is_loopback_only_and_persistent(compose):
@@ -121,8 +166,8 @@ def test_datasource_points_to_local_prometheus(datasource):
 # ---------- Dashboards ----------
 
 
-def test_there_is_a_system_dashboard():
-    assert [p.name for p in DASHBOARDS] == ["api-system.json"]
+def test_there_are_the_system_and_model_dashboards():
+    assert [p.name for p in DASHBOARDS] == ["api-system.json", "model-performance.json"]
 
 
 @pytest.mark.parametrize("path", DASHBOARDS, ids=lambda p: p.name)
@@ -149,8 +194,36 @@ def test_dashboard_only_queries_metrics_the_api_exports(path):
         r"\b(?:http_|classify_|predictions_|labels_|model_)[a-z0-9_]*"
     )
     for title, expr in panel_exprs(dashboard):
-        for name in api_metric.findall(expr):
+        # Label values in quotes (e.g. group="model_version") are not metrics.
+        for name in api_metric.findall(re.sub(r'"[^"]*"', '""', expr)):
             assert name in exported, f"{title}: unknown metric {name}"
+
+
+@pytest.mark.parametrize("path", DASHBOARDS, ids=lambda p: p.name)
+def test_dashboard_only_queries_metrics_the_exporter_serves(path):
+    dashboard = json.loads(path.read_text(encoding="utf-8"))
+    served = monitoring_metric_names()
+    for title, expr in panel_exprs(dashboard):
+        for name in re.findall(r"\bflight_delay_[a-z0-9_]+", expr):
+            assert name in served, f"{title}: unknown metric {name}"
+
+
+def test_model_dashboard_covers_the_issue_requirements():
+    dashboard = json.loads(
+        (MONITORING / "grafana/dashboards/model-performance.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    queries = " ".join(expr for _, expr in panel_exprs(dashboard))
+    for needle in (
+        "flight_delay_perf_macro_f1",  # overall metrics
+        "flight_delay_perf_daily_macro_f1",  # per round
+        'group="carrier"',  # per airline
+        'group="origin"',  # per airport
+        "flight_delay_drift_psi",  # drift score per feature
+        "predictions_total",  # predicted class distribution over time
+    ):
+        assert needle in queries, needle
 
 
 def test_system_dashboard_covers_the_issue_requirements():

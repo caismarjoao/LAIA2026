@@ -80,6 +80,35 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Model performance (from /labels) and input drift, computed from the
+  # prediction log and exposed on 127.0.0.1:9108/metrics (issue #75). Same image
+  # as the API, so code and drift reference match the deployed version.
+  monitoring-exporter:
+    image: ${INFERENCE_IMAGE:?INFERENCE_IMAGE is required}
+    container_name: flight-delay-monitoring-exporter
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - src.monitoring.exporter
+      - --db=/app/logs/predictions.db
+      - --host=127.0.0.1
+      - --port=9108
+      - --out=/app/logs/drift
+      - --modes=live,sandbox
+      - --performance-interval=600
+      - --drift-interval=3600
+    # Not mounted read-only: SQLite in WAL mode needs to write the -shm file even
+    # for readers. The code only opens the database with mode=ro connections.
+    volumes:
+      - prediction_logs:/app/logs
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   grafana:
     image: grafana/grafana:13.3.3
     container_name: flight-delay-grafana

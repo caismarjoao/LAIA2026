@@ -146,8 +146,56 @@ Sucesso! O teu pipeline está pronto para Produção.
 3. Quando for pedido o login, usa:
    - **Username:** `admin` (tudo em minúsculas)
    - **Password:** `<password>`
-4. Em **Experiments**, abre `flight_delay_training`. Cada treino aparece como um run `multi_model_temporal_split`; expande-o para ver um run por modelo e abre `comparison/models.csv` para a tabela de comparação.
-5. Em **Models**, abre `flight-delay-classifier` para ver as versões registadas do modelo.
+4. Em **Experiments**, abre `flight_delay_training`. Cada treino aparece como um run `multi_model_temporal_split`; expande-o (**+** à esquerda do nome) para ver um run por modelo (`stage=selection`) e o run `refit_<modelo>` (`stage=refit`). Abre `comparison/models.csv` no run pai para a tabela de comparação.
+5. Em **Models**, abre `flight-delay-classifier` para ver as versões registadas do modelo (ver secção 5.1).
+
+### 5.1. Model Registry: versões, aliases e tags
+
+Cada treino (`python -m src.models.train_model`, também corrido pelo workflow **Train** em cada push para a `main`) faz:
+
+1. **Seleção:** treina os modelos de `configs/models.yaml` (ou só os de `TRAIN_MODELS`) numa amostra `TRAIN_FRACTION` do período de treino (< 2023-07-01) e avalia-os no teste (>= 2023-07-01). Ganha o melhor `test_f1_macro`; em empate técnico (diferença <= 0.005) ganha o mais leve.
+2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção.
+3. **Registo:** o modelo retreinado é registado como uma nova versão de `flight-delay-classifier`.
+
+**Nome e versões.** Há um único modelo registado, `flight-delay-classifier` (variável `MODEL_NAME`). Cada treino cria uma versão nova (1, 2, 3, …), que nunca é alterada nem apagada.
+
+**Aliases** (nomes que apontam para uma versão e mudam de sítio):
+
+| Alias | Aponta para | Quem o muda |
+|---|---|---|
+| `staging` | A última versão treinada, seja melhor ou não | O treino, sempre |
+| `champion` | A versão servida pela API (`MODEL_ALIAS`) | O treino, só se o `test_f1_macro` da nova versão for maior; ou à mão (rollback) |
+
+**Tags de cada versão:**
+
+| Tag | Significado |
+|---|---|
+| `model_name` | Algoritmo (ex.: `hist_gradient_boosting`) |
+| `test_f1_macro`, `test_accuracy`, `test_balanced_accuracy`, `test_f1_weighted` | Métricas de teste do run de seleção |
+| `selection_metric` | Métrica usada para escolher e promover (`test_f1_macro`) |
+| `selection_run_id` | Run onde essas métricas foram medidas |
+| `refit_run_id` | Run que treinou o modelo registado |
+| `parent_run_id` | Run pai do treino (tabela de comparação) |
+| `git_commit` | Commit do código usado |
+| `data_version`, `data_md5` | Versão (MD5) do ficheiro de dados |
+| `train_fraction`, `refit_fraction` | Amostras usadas na seleção e no retreino |
+| `refit_n_rows`, `refit_date_range` | Número de voos e intervalo de datas do retreino |
+
+**Rollback:** para voltar a servir uma versão anterior, passa-lhe o alias `champion` e reinicia a API:
+
+```bash
+python -m src.models.promote_model <versao>
+```
+
+**Variáveis do treino:**
+
+| Variável | Por omissão | Significado |
+|---|---|---|
+| `TRAIN_FRACTION` | `0.2` | Amostra do período de treino usada na seleção |
+| `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
+| `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
+
+> **Modo rápido:** neste momento o `.github/workflows/train.yml` define `TRAIN_MODELS=hist_gradient_boosting` e `REFIT_FRACTION=0.1`, para os treinos automáticos serem curtos. Para voltar ao fluxo completo (os 3 modelos e o retreino com 100%), basta apagar essas duas linhas do bloco `env` do passo **Treino**.
 
 ## 6. Consultar o registo de pedidos e predições
 
@@ -244,24 +292,9 @@ docker exec flight-delay-inference python -m src.monitoring.drift_job run \
   --db /app/logs/predictions.db --out /app/logs/drift
 ```
 
-Para o Prometheus, `serve` repete o cálculo a cada `--interval` segundos e expõe as métricas `flight_delay_drift_*` em `:9108/metrics`:
+Na VM não é preciso lançar nada à mão: o contentor `flight-delay-monitoring-exporter`, instalado pelo deploy, repete este cálculo de hora a hora, continua a escrever os mesmos ficheiros em `/app/logs/drift` e expõe as métricas `flight_delay_drift_*` ao Prometheus (ver a [secção 8.5](#85-dashboard-de-desempenho-e-drift)). Os alertas estão em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml).
 
-```bash
-docker exec -d flight-delay-inference python -m src.monitoring.drift_job serve \
-  --db /app/logs/predictions.db --out /app/logs/drift --interval 3600
-```
-
-Configuração de scrape (a juntar à do Prometheus do #60) e alertas em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml):
-
-```yaml
-scrape_configs:
-  - job_name: flight-delay-drift
-    scrape_interval: 5m
-    static_configs:
-      - targets: ["127.0.0.1:9108"]
-```
-
-O `docker exec -d` não sobrevive a um redeploy do contentor: depois de cada deploy, volta a lançar o comando. O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
+O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
 
 
 ## 8. Monitorização: Prometheus e Grafana
@@ -272,6 +305,7 @@ O Prometheus recolhe a cada 15 segundos as métricas da API (`/metrics`), e o Gr
 |---|---|
 | **Grafana** | <http://10.17.0.220:3000>, utilizador `admin`, password no secret `GRAFANA_ADMIN_PASSWORD` |
 | **Dashboard de sistema** | pasta **Flight Delay** → **Flight Delay API - System** (é também a página inicial) |
+| **Dashboard do modelo** | pasta **Flight Delay** → **Flight Delay - Model Performance & Drift** ([secção 8.5](#85-dashboard-de-desempenho-e-drift)) |
 | **Prometheus** | só dentro da VM, em `127.0.0.1:9090` (não tem login, por isso não fica exposto) |
 | **Configuração** | [`deploy/monitoring/`](deploy/monitoring/): scrape, datasource e dashboards em JSON |
 | **Volumes Docker** | `flight-delay-inference_prometheus_data` (90 dias ou 5 GB de histórico) e `flight-delay-inference_grafana_data` (utilizadores e definições) |
@@ -318,9 +352,34 @@ curl -s http://127.0.0.1:9090/-/ready
 curl -s http://127.0.0.1:3000/api/health
 docker logs --tail 50 flight-delay-prometheus
 docker logs --tail 50 flight-delay-grafana
+curl -s http://127.0.0.1:9108/metrics | grep -E 'last_run_success|perf_macro_f1\{'
+docker logs --tail 50 flight-delay-monitoring-exporter
 ```
 
 Tal como o volume das predições, **nunca corras `docker compose down -v` nem `docker volume rm`** nestes volumes.
+
+### 8.5. Dashboard de desempenho e drift
+
+O contentor `flight-delay-monitoring-exporter` corre a mesma imagem da API e lê o mesmo registo de predições (`src/monitoring/exporter.py`). Calcula:
+
+- **Desempenho**, a cada 10 minutos, com as labels recebidas em `/labels`: macro-F1, accuracy e a baseline "sempre `on_time`", separados por modo (`live` e `sandbox`). Como as labels chegam no dia seguinte, a "última ronda" são as 24 h de predições até à predição mais recente que já tem label. Os subgrupos (companhia, aeroporto de origem) só aparecem com pelo menos 100 voos com label nessa janela.
+- **Drift**, de hora a hora, como na [secção 7](#7-drift-das-features-de-entrada).
+
+As métricas ficam em `127.0.0.1:9108/metrics` (`flight_delay_perf_*` e `flight_delay_drift_*`), e o Prometheus lê-as a cada minuto (job `monitoring-exporter`).
+
+O dashboard **Flight Delay - Model Performance & Drift** tem um seletor **Mode** (`live` por defeito) e estas secções:
+
+| Secção | O que mostra |
+|---|---|
+| Latest round | Macro-F1, baseline, ganho sobre a baseline, accuracy, voos com label, cobertura de labels e idade da última label |
+| Performance over time | Macro-F1 da última ronda ao longo do tempo e uma tabela com uma linha por dia (ronda) |
+| Delay categories | F1 por categoria, categorias reais vs previstas e a percentagem de cada categoria prevista ao longo do tempo |
+| Subgroups | Mapas de cor da macro-F1 por companhia e pelos 15 piores aeroportos ao longo do tempo, e tabelas por companhia, aeroporto e versão do modelo |
+| Input drift | Estado do drift, PSI por feature (agora e ao longo do tempo, com os limiares 0,1 e 0,25), estado por feature e categorias nunca vistas |
+
+Os valores ao longo do tempo vêm do histórico do Prometheus, por isso só existem a partir do momento em que o exportador começou a correr. A tabela por dia é calculada a partir do registo e mostra logo todos os dias com labels (últimos 60).
+
+Para o relatório: escolhe o período no canto superior direito e usa **Share** → **Export** → **PNG**, ou faz uma captura de ecrã do browser.
 
 ## Problemas comuns
 
@@ -331,6 +390,7 @@ Tal como o volume das predições, **nunca corras `docker compose down -v` nem `
 | Erro `401` ou de autenticação no treino | Credenciais erradas no `.env` | Confirma o `MLFLOW_TRACKING_USERNAME` e o `MLFLOW_TRACKING_PASSWORD` |
 | `ModuleNotFoundError: No module named 'src'` | Corrido da pasta errada ou sem `-m` | Corre `python -m src.models.train` na raiz do repositório |
 | `FileNotFoundError` em `bts.parquet` | Faltam os dados processados | Segue o [passo 4.3](#43-confirmar-que-tens-os-dados) |
-| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 7.1](#81-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 7.2](#82-abrir-o-grafana) |
+| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 8.1](#81-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 8.2](#82-abrir-o-grafana) |
 | Painéis do Grafana sem dados | O Prometheus não consegue ler a API | Em **Status** → **Targets** do Prometheus, o job `inference` tem de estar **UP**; confirma `curl http://127.0.0.1:8080/metrics` na VM |
 | O deploy falha com `SMOKE TEST FAILED` | A nova imagem responde ao `/health`, mas o `/classify` falha ou devolve um formato errado (o contentor novo fica a correr) | Vê o log do passo **Deploy Inference to VM**. A imagem não foi registada, por isso `~/flight-delay-inference/current-image.txt` ainda tem a última que passou: volta a ela em **Actions** → **CD - Inference Docker** → **Run workflow**, com esse `image_ref` |
+| Dashboard do modelo vazio | Ainda não há labels para o modo escolhido, ou o exportador está parado | No dashboard, vê **Performance job** e **Exporter**; na VM, `docker logs --tail 50 flight-delay-monitoring-exporter` |
