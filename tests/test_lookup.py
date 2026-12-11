@@ -199,7 +199,7 @@ def test_date_line_flights_dated_another_day(store):
                 1440 + 480,
                 elapsed=420,
                 CRS_ARR_TIME=1900,
-                arr_delay=70.0,
+                arr_delay=100.0,
             ),
             # N8's next leg, from HNL at 23:00 on day 1: previous leg dated day 2.
             flight("N8", hnl, lax, 1380, elapsed=330),
@@ -212,8 +212,8 @@ def test_date_line_flights_dated_another_day(store):
     n8 = assert_same_as_training(lookup, rows, rows.index[[3]]).iloc[0]
 
     assert (n9["PREV_LEG_STATUS"], n9["PREV_ARR_DELAY"]) == (1, 30.0)
-    assert (n8["PREV_LEG_STATUS"], n8["PREV_ARR_DELAY"]) == (1, 70.0)
-    assert n8["ORIGIN_ARR_COUNT"] == 1  # N8 lands at HNL at 20:10
+    assert (n8["PREV_LEG_STATUS"], n8["PREV_ARR_DELAY"]) == (1, 100.0)
+    assert n8["ORIGIN_ARR_COUNT"] == 1  # N8 lands at HNL at 20:40
 
 
 def test_flight_never_uses_its_own_outcome(store):

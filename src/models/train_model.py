@@ -58,6 +58,12 @@ from src.data.clean_data import (
     low_card_categorical,
     numeric_features,
 )
+from src.data.origin_delay_features import (
+    ORIGIN_DELAY_FEATURES,
+    ORIGIN_DEPARTURE_FEATURES,
+)
+from src.data.previous_leg_features import PREVIOUS_LEG_NUMERIC, PREVIOUS_LEG_STATUS
+from src.inference.lookup import FEATURE_DTYPES
 from src.models.model_factory import (
     SKOPS_TRUSTED_TYPES,
     build_pipeline,
@@ -114,18 +120,41 @@ RANDOM_STATE = 42
 EVALUATION_START = "2024-01-01"
 
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
-MLFLOW_EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT_NAME") or "flight_delay_training"
+# Experiment por conjunto de features: os modelos só com as features do pedido
+# ficam em flight_delay_training (histórico); com as features de outros voos, em
+# flight_delay_training_lookup. MLFLOW_EXPERIMENT_NAME, se definido, manda.
+MLFLOW_EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT_NAME") or None
+REQUEST_ONLY_EXPERIMENT = "flight_delay_training"
+LOOKUP_EXPERIMENT = "flight_delay_training_lookup"
+
+# Cor fixa por modelo no MLflow UI (a UI lê a tag mlflow.runColor; sem ela a cor
+# vem do ID do run). O refit usa a cor do modelo de onde vem.
+RUN_COLOR_TAG = "mlflow.runColor"
+PARENT_RUN_COLOR = "#7C3AED"
 MLFLOW_REGISTERED_MODEL = model_name()
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 
-# Features de entrada por tipo de encoding (registadas em features/feature_spec.json)
-FEATURE_GROUPS = {
-    "input_features": input_features,
-    "numeric_features": numeric_features,
-    "low_card_categorical": low_card_categorical,
-    "high_card_categorical": high_card_categorical,
+# Features de outros voos (#54, #55): calculadas no pré-processamento e, na API,
+# pelo lookup store com as mesmas funções (#61, #67). Só usam resultados
+# conhecidos antes de CRS_DEP_TIME - prediction.lead_minutes.
+OTHER_FLIGHT_GROUPS = {
+    "previous_leg": {
+        "numeric": PREVIOUS_LEG_NUMERIC,
+        "low_card": [PREVIOUS_LEG_STATUS],
+    },
+    "origin_delays": {"numeric": ORIGIN_DELAY_FEATURES, "low_card": []},
+    "origin_departures": {"numeric": ORIGIN_DEPARTURE_FEATURES, "low_card": []},
 }
+# Grupos usados pelo modelo, separados por vírgulas; "none" = só as features do
+# pedido (o contrato antigo, sem lookup). Por omissão, todos.
+TRAIN_FEATURE_GROUPS = [
+    g.strip()
+    for g in (os.environ.get("TRAIN_FEATURE_GROUPS") or ",".join(OTHER_FLIGHT_GROUPS))
+    .replace("none", "")
+    .split(",")
+    if g.strip()
+]
 
 SELECTION_METRIC = "test_f1_macro"
 # Diferenças de macro-F1 até este valor contam como empate técnico e ganha o
@@ -137,6 +166,12 @@ SELECTION_TIE_BREAKER = "model_size_mb"
 # Baseline trivial (Issue #95): prever sempre on_time (DELAY_CLASS 0, a classe
 # maioritária). Dá ~70% de accuracy mas macro-F1 ~0.29, a referência mínima.
 BASELINE_NAME = "baseline_always_on_time"
+RUN_COLORS = {
+    "hist_gradient_boosting": "#2563EB",
+    "random_forest": "#16A34A",
+    "logistic_regression": "#EA580C",
+    BASELINE_NAME: "#6B7280",
+}
 BASELINE_CLASS = 0
 
 # Métricas do run de seleção copiadas para as tags da versão registada: o modelo
@@ -200,6 +235,62 @@ def log_evaluation(y_test, y_pred, prefix="test"):
     return metrics
 
 
+def experiment_name(groups=None) -> str:
+    """Experiment do treino: MLFLOW_EXPERIMENT_NAME, ou um por conjunto de features."""
+    if MLFLOW_EXPERIMENT:
+        return MLFLOW_EXPERIMENT
+    groups = TRAIN_FEATURE_GROUPS if groups is None else groups
+    return LOOKUP_EXPERIMENT if groups else REQUEST_ONLY_EXPERIMENT
+
+
+def run_color(model: str) -> dict:
+    """Tag de cor do run para este modelo (vazia se o modelo não tiver cor fixa)."""
+    color = RUN_COLORS.get(model)
+    return {RUN_COLOR_TAG: color} if color else {}
+
+
+def model_features(groups: list[str]) -> dict:
+    """Colunas de entrada do modelo: as do pedido mais as dos grupos de outros voos.
+
+    Devolve {"columns", "extra_numeric", "extra_low_card", "groups"}: o que o
+    build_pipeline recebe e o que é registado em features/feature_spec.json.
+    """
+    unknown = sorted(set(groups) - set(OTHER_FLIGHT_GROUPS))
+    if unknown:
+        raise ValueError(
+            f"TRAIN_FEATURE_GROUPS desconhecidos: {unknown}. "
+            f"Disponíveis: {sorted(OTHER_FLIGHT_GROUPS)} ou 'none'"
+        )
+    extra_numeric = [c for g in groups for c in OTHER_FLIGHT_GROUPS[g]["numeric"]]
+    extra_low_card = [c for g in groups for c in OTHER_FLIGHT_GROUPS[g]["low_card"]]
+    return {
+        "columns": input_features + extra_numeric + extra_low_card,
+        "extra_numeric": extra_numeric,
+        "extra_low_card": extra_low_card,
+        "groups": list(groups),
+    }
+
+
+def feature_groups(features: dict) -> dict:
+    """Features de entrada por tipo de encoding (features/feature_spec.json e params)."""
+    return {
+        "input_features": features["columns"],
+        "numeric_features": numeric_features + features["extra_numeric"],
+        "low_card_categorical": low_card_categorical + features["extra_low_card"],
+        "high_card_categorical": high_card_categorical,
+        "other_flight_groups": features["groups"],
+    }
+
+
+def pipeline_for(name: str, params: dict, features: dict):
+    return build_pipeline(
+        name,
+        params,
+        extra_numeric=features["extra_numeric"],
+        extra_low_card=features["extra_low_card"],
+    )
+
+
 def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
     """Lê o Parquet pré-processado com as colunas de entrada do modelo e o alvo."""
     available_cols = set(pq.read_schema(data_path).names)
@@ -231,6 +322,8 @@ def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
             "(período de avaliação): o treino só pode usar dados anteriores"
         )
 
+    # Features de outros voos com os mesmos tipos que a API lhes dá (lookup.py)
+    extra_dtypes = {c: FEATURE_DTYPES[c] for c in extra_columns if c in FEATURE_DTYPES}
     return df.astype(
         {
             "CRS_DEP_TIME": "float32",
@@ -239,6 +332,7 @@ def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
             "DEST_AIRPORT_ID": "int32",
             "OP_CARRIER_FL_NUM": "int32",
             "DELAY_CLASS": "int64",
+            **extra_dtypes,
         }
     )
 
@@ -264,18 +358,25 @@ def log_pipeline(pipeline, input_example):
 
 
 def train_and_log_model(
-    name, params, X_train, y_train, X_test, y_test, shared_params, lineage
+    name, params, X_train, y_train, X_test, y_test, shared_params, lineage, features
 ):
     """Treina um modelo num run MLflow nested e devolve a sua linha da comparação.
 
     `lineage` = {"tags": ..., "data_path": ...}: commit e versão dos dados, repetidos
     em cada run para que qualquer modelo seja rastreável sem passar pelo run pai.
     """
-    pipeline = build_pipeline(name, params)
+    pipeline = pipeline_for(name, params, features)
     classifier = pipeline.named_steps["classifier"]
 
     with mlflow.start_run(run_name=name, nested=True) as run:
-        mlflow.set_tags({"model_name": name, "stage": "selection", **lineage["tags"]})
+        mlflow.set_tags(
+            {
+                "model_name": name,
+                "stage": "selection",
+                **run_color(name),
+                **lineage["tags"],
+            }
+        )
         log_datasets(
             {"training": X_train, "testing": X_test},
             lineage["data_path"],
@@ -300,7 +401,8 @@ def train_and_log_model(
         metrics = log_evaluation(y_test, y_pred)
         log_subgroup_metrics(X_test, y_test, y_pred, unique_labels(y_test, y_pred))
         mlflow.log_dict(
-            feature_spec(pipeline, FEATURE_GROUPS), "features/feature_spec.json"
+            feature_spec(pipeline, feature_groups(features)),
+            "features/feature_spec.json",
         )
         size_mb = serialized_size_mb(pipeline)
         mlflow.log_metrics({"train_time_seconds": train_time, "model_size_mb": size_mb})
@@ -332,7 +434,12 @@ def evaluate_baseline(X_train, y_train, X_test, y_test, shared_params, lineage):
     baseline = DummyClassifier(strategy="constant", constant=BASELINE_CLASS)
     with mlflow.start_run(run_name=BASELINE_NAME, nested=True) as run:
         mlflow.set_tags(
-            {"model_name": BASELINE_NAME, "stage": "baseline", **lineage["tags"]}
+            {
+                "model_name": BASELINE_NAME,
+                "stage": "baseline",
+                **run_color(BASELINE_NAME),
+                **lineage["tags"],
+            }
         )
         log_data_profile(y_train, y_test)
         mlflow.log_params(
@@ -356,14 +463,16 @@ def evaluate_baseline(X_train, y_train, X_test, y_test, shared_params, lineage):
     return {"model": BASELINE_NAME, "run_id": run.info.run_id, **metrics}
 
 
-def refit_and_log_model(best_row, params, X_all, y_all, refit_params, lineage):
+def refit_and_log_model(
+    best_row, params, X_all, y_all, refit_params, lineage, features
+):
     """Retreina o modelo vencedor (mesmos hiperparâmetros) em todos os dados, num run
     nested com stage=refit. Não há métricas de teste: este modelo já viu o teste.
 
     Devolve {"run_id", "model_uri", "train_time_seconds", "model_size_mb"}.
     """
     name = best_row["model"]
-    pipeline = build_pipeline(name, params)
+    pipeline = pipeline_for(name, params, features)
     classifier = pipeline.named_steps["classifier"]
 
     with mlflow.start_run(run_name=f"refit_{name}", nested=True) as run:
@@ -372,6 +481,7 @@ def refit_and_log_model(best_row, params, X_all, y_all, refit_params, lineage):
                 "model_name": name,
                 "stage": "refit",
                 "selection_run_id": best_row["run_id"],
+                **run_color(name),
                 **lineage["tags"],
             }
         )
@@ -393,7 +503,8 @@ def refit_and_log_model(best_row, params, X_all, y_all, refit_params, lineage):
         train_time = time.perf_counter() - inicio_treino
 
         mlflow.log_dict(
-            feature_spec(pipeline, FEATURE_GROUPS), "features/feature_spec.json"
+            feature_spec(pipeline, feature_groups(features)),
+            "features/feature_spec.json",
         )
         size_mb = serialized_size_mb(pipeline)
         mlflow.log_metrics({"train_time_seconds": train_time, "model_size_mb": size_mb})
@@ -453,14 +564,15 @@ def version_tags(
     }
 
 
-def load_refit_data(data_path: Path, project_root: Path):
+def load_refit_data(data_path: Path, project_root: Path, features: dict):
     """Dados do retreino (#65): todo o período (treino + teste), amostra REFIT_FRACTION.
 
     Lidos do disco só depois da seleção e do gate, quando os dados da seleção já
     foram libertados: assim o retreino com 100% (13M voos) tem a memória para si.
     Com 100% não há cópias: o alvo sai com pop e o resto já são as features.
     """
-    df = load_dataset(data_path)
+    columns = features["columns"]
+    df = load_dataset(data_path, columns[len(input_features) :])
     n_total = len(df)
     if REFIT_FRACTION < 1:
         df = df.sample(frac=REFIT_FRACTION, random_state=RANDOM_STATE)
@@ -474,7 +586,7 @@ def load_refit_data(data_path: Path, project_root: Path):
         "data_path": str(data_path.relative_to(project_root)),
     }
     y = df.pop("DELAY_CLASS")
-    X = df if list(df.columns) == list(input_features) else df[input_features]
+    X = df if list(df.columns) == list(columns) else df[columns]
     return X, y, refit_params
 
 
@@ -698,13 +810,20 @@ def main():
     models_config = load_models_config()
     model_names = resolve_model_names(models_config, TRAIN_MODELS)
     print(f"Modelos a treinar: {', '.join(model_names)}")
+    features = model_features(TRAIN_FEATURE_GROUPS)
+    print(
+        f"Features: {len(features['columns'])} colunas "
+        f"(outros voos: {', '.join(features['groups']) or 'nenhum'})"
+    )
 
     print(f"0. A ligar ao MLflow em {MLFLOW_TRACKING_URI}...")
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+    experiment = experiment_name(features["groups"])
+    print(f"   -> Experiment: {experiment}")
+    mlflow.set_experiment(experiment)
 
     print("1. A carregar os dados pré-processados...")
-    df = load_dataset(data_path)
+    df = load_dataset(data_path, features["columns"][len(input_features) :])
 
     # 2. Divisão Temporal por Data Explícita (Issue #50) — feita uma vez, igual para todos os modelos
     if COMPARE_RANDOM_SPLIT:
@@ -723,9 +842,9 @@ def main():
         f"   -> Validação/Teste: {datas_split['val_start_date']} a {datas_split['val_end_date']}"
     )
 
-    X_train = train_df[input_features]
+    X_train = train_df[features["columns"]]
     y_train = train_df["DELAY_CLASS"]
-    X_test = test_df[input_features]
+    X_test = test_df[features["columns"]]
     y_test = test_df["DELAY_CLASS"]
 
     # Amostra aleatória apenas dentro do conjunto de treino (nunca toca na validação)
@@ -749,7 +868,7 @@ def main():
         "n_train": len(X_train),
         "n_val": len(X_test),
         **datas_split,
-        **FEATURE_GROUPS,
+        **feature_groups(features),
     }
 
     # Commit do código e versão (MD5) dos dados, em todos os runs (Issue #62)
@@ -764,7 +883,13 @@ def main():
     )
 
     with mlflow.start_run(run_name=f"multi_model_{split_label}") as parent_run:
-        mlflow.set_tags(lineage["tags"])
+        mlflow.set_tags(
+            {
+                **lineage["tags"],
+                RUN_COLOR_TAG: PARENT_RUN_COLOR,
+                "feature_set": "+".join(["request", *features["groups"]]),
+            }
+        )
         log_datasets(
             {"training": X_train, "testing": X_test},
             data_path,
@@ -794,6 +919,7 @@ def main():
                 y_test,
                 shared_params,
                 lineage,
+                features,
             )
             for name in model_names
         ]
@@ -866,7 +992,9 @@ def main():
         gc.collect()
 
         if decision["promote"]:
-            X_refit, y_refit, refit_params = load_refit_data(data_path, project_root)
+            X_refit, y_refit, refit_params = load_refit_data(
+                data_path, project_root, features
+            )
             print(
                 f"\n6. A retreinar '{best_row['model']}' com todos os dados "
                 f"({REFIT_FRACTION:.0%} de {refit_params['n_refit_before_sampling']} voos)..."
@@ -878,6 +1006,7 @@ def main():
                 y_refit,
                 refit_params,
                 lineage,
+                features,
             )
             mlflow.set_tag("refit_run_id", refit["run_id"])
             del X_refit, y_refit

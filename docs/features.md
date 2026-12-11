@@ -4,7 +4,7 @@
 
 **Lookup (#61):** na inferência, estas features saem de `src/inference/lookup.py`, que aplica as mesmas funções ao download 2024+ guardado em Parquet (um diretório por `FL_DATE`). Ver [`README_VM.md`](../README_VM.md#9-lookup-de-voos-anteriores-61).
 
-Features calculadas a partir de **outros voos** (no pré-processamento, depois de remover cancelados/desviados). Todas usam o mesmo **momento da previsão**: `cutoff = CRS_DEP_TIME − lead_minutes`, definido uma única vez em `prediction.lead_minutes` ([`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml)) – **60 min por defeito** (conservador) até o #89 confirmar quando o leaderboard pede previsões. `ARR_DELAY` só é usado para voos que **já aterraram antes do cutoff** e é sempre removido antes de gravar o Parquet (`remove_after_features`).
+Features calculadas a partir de **outros voos** (no pré-processamento, depois de remover cancelados/desviados). Todas usam o mesmo **momento da previsão**: `cutoff = CRS_DEP_TIME − lead_minutes`, definido uma única vez em `prediction.lead_minutes` ([`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml)) – **30 min** (meia hora antes da partida programada, a hora do embarque). O pedido do leaderboard não define um "agora" (#89), por isso o corte fica entre os 60 min conservadores e o limite otimista de 0 (à hora da partida). As medições abaixo foram feitas com 60. `ARR_DELAY` só é usado para voos que **já aterraram antes do cutoff** e é sempre removido antes de gravar o Parquet (`remove_after_features`).
 
 ## Avião: voo anterior do mesmo `TAIL_NUM` (Issue #55)
 
@@ -37,7 +37,8 @@ A chegada do voo anterior e a partida atual acontecem **no mesmo aeroporto**, lo
 | Previsão feita | macro-F1 base | + voo anterior | Ganho |
 |---|---|---|---|
 | à hora programada (`lead_minutes: 0`) – limite superior otimista | 0.385 | 0.577 | +0.193 |
-| **1 h antes (`60`) – valor por defeito** | 0.385 | **0.458** | **+0.072** |
+| **30 min antes (`30`) – valor usado** | 0.385 | por medir | entre os dois |
+| 1 h antes (`60`) – valor anterior | 0.385 | 0.458 | +0.072 |
 | 3 h antes (`180`) | 0.384 | 0.417 | +0.033 |
 
 O ganho depende muito do momento da previsão: o valor de `lead_minutes` tem de corresponder ao momento em que o leaderboard pede as previsões (#89). Com `lead 0` a previsão é feita à hora da partida, quando "o avião ainda não chegou" já é praticamente o atraso a acontecer (98,9% atrasam) – só é legítimo se a previsão for mesmo feita nesse instante, por isso não é o valor de referência.
@@ -189,7 +190,7 @@ Com `previous_days` as features ficam quase vazias (e os poucos valores são env
 ### Decisão
 
 1. **O professor autorizou, na defesa do projeto, usar os voos anteriores ao voo a prever.** O lookup usa `history: same_day` (`configs/datasets/bts_flights_config.yaml`), a mesma regra das features do treino:
-   - só resultados conhecidos antes do corte `CRS_DEP_TIME − lead_minutes` (60 min), calculado **voo a voo** (o pedido do leaderboard não define um "agora");
+   - só resultados conhecidos antes do corte `CRS_DEP_TIME − lead_minutes` (30 min), calculado **voo a voo** (o pedido do leaderboard não define um "agora");
    - **nunca o próprio voo**: a sua linha do download é retirada do histórico (só o horário programado é usado, nunca o resultado);
    - os outros voos do mesmo pedido também não contribuem com resultados: partem todos depois do corte uns dos outros (blocos de ~1 h de partidas).
 2. A regra é a mesma no treino (2022–2023) e na inferência, com as mesmas funções (ver a secção seguinte).
@@ -221,4 +222,4 @@ Com o código do #61 eram 91 voos diferentes (e todos os voos sem dados ficavam 
 | Linha de data (#68): um voo para GUM/SPN pode ter data local de dois dias antes; um voo de GUM/SPN, a data do dia seguinte | 1 + 7 (partidas de GUM e de HNL) | lê também esses dias, só para voos de/para GUM e SPN |
 | Janelas sem dados preenchidas com as médias de 2022–23 em vez da mediana do pipeline | todos os voos sem dados | a API passa `NaN` e o pipeline imputa como no treino |
 
-O modelo de produção só passa a usar estas features quando for treinado com elas e promovido (`build_pipeline` com as colunas extra, hoje só no `compare_features.py`).
+O `train_model` treina com estas features por omissão (`TRAIN_FEATURE_GROUPS`, os três grupos): `build_pipeline` recebe as 12 numéricas e `PREV_LEG_STATUS` como categórica, com os mesmos tipos que a API lhes dá (`FEATURE_DTYPES` do lookup). O modelo de produção passa a usá-las quando uma versão treinada com elas for promovida; no quality gate, o champion anterior recebe só as colunas com que foi treinado, por isso a comparação é feita nos mesmos voos.
