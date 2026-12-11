@@ -46,18 +46,17 @@ jobs:
             -v /home/admin/data:/app/data \
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
 
-      # Fluxo completo: os 3 modelos de configs/models.yaml comparados com
-      # TRAIN_FRACTION e o vencedor retreinado com REFIT_FRACTION de todos os dados
-      # (treino + teste).
-      # REFIT_FRACTION=0.35 (4,6M voos): o retreino com 100% (13,3M voos) morre
-      # sem memória na VM (exit 137): o pré-processamento produz uma matriz float64
-      # de 4 GB e o early stopping do HGB copia-a. 0.35 fica abaixo dos 4,9M voos
-      # com que a seleção (TRAIN_FRACTION=0.5) já treina neste mesmo job.
-      # MODO RÁPIDO (só o HGB e retreino com 10%): TRAIN_MODELS e REFIT_FRACTION "0.1".
+      # MODO RÁPIDO (por defeito, combinado na equipa): só o HGB, seleção com
+      # TRAIN_FRACTION=0.1 e retreino com REFIT_FRACTION=0.1. Cada merge em src/
+      # volta a treinar, por isso o treino tem de ser curto.
+      # Fluxo completo (3 modelos, seleção com 0.5): comentar TRAIN_MODELS e pôr
+      # TRAIN_FRACTION=0.5 na linha do docker run. Com REFIT_FRACTION=1.0 (13,3M
+      # voos) o retreino morre sem memória na VM (exit 137): a matriz pré-processada
+      # tem 4 GB em float64 e o early stopping do HGB copia-a.
       - name: Treino
         env:
-          REFIT_FRACTION: "0.35"
-          # TRAIN_MODELS: hist_gradient_boosting
+          TRAIN_MODELS: hist_gradient_boosting
+          REFIT_FRACTION: "0.1"
         run: |
           mkdir -p outputs
           # "-e VAR" sem valor só passa a variável se estiver definida acima;
@@ -69,7 +68,7 @@ jobs:
             -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
-            -e TRAIN_FRACTION=0.5 \
+            -e TRAIN_FRACTION=0.1 \
             -e TRAIN_MODELS \
             -e REFIT_FRACTION \
             flight-train:${{ github.sha }} python -m src.models.train_model
