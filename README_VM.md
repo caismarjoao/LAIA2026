@@ -322,6 +322,42 @@ docker logs --tail 50 flight-delay-grafana
 
 Tal como o volume das predições, **nunca corras `docker compose down -v` nem `docker volume rm`** nestes volumes.
 
+## 9. Degradação por companhia e aeroporto
+
+O job `src/monitoring/subgroups.py` calcula o macro-F1 `live` de cada companhia e de cada aeroporto de origem na janela do relatório de desempenho (24 h até à última predição com label) e compara-o com a referência do campeão em `src/monitoring/subgroup_reference.json`. Um grupo só é sinalizado se cair **mais do que o global**: `degradação local = (referência − live) do grupo − (referência − live) global`. Limiares: ≥ 0,10 `warn` e ≥ 0,15 `alert`; grupos com menos de 200 voos com label não são avaliados. A calibração está em [`docs/subgroup_monitoring.md`](docs/subgroup_monitoring.md).
+
+Uma execução (escreve `subgroups_report.json`, `subgroups.csv`, `subgroups_history.csv` e `subgroups.prom` em `--out`):
+
+```bash
+docker exec flight-delay-inference python -m src.monitoring.subgroups run \
+  --db /app/logs/predictions.db --out /app/logs/subgroups
+```
+
+Para o Prometheus, `serve` expõe as métricas `flight_delay_subgroup_*` em `:9109/metrics`; configuração de scrape (a juntar a [`deploy/monitoring/prometheus/prometheus.yml`](deploy/monitoring/prometheus/prometheus.yml), da secção 8) e alertas em [`monitoring/prometheus/subgroup_alerts.yml`](monitoring/prometheus/subgroup_alerts.yml):
+
+```bash
+docker exec -d flight-delay-inference python -m src.monitoring.subgroups serve \
+  --db /app/logs/predictions.db --out /app/logs/subgroups --interval 3600
+```
+
+```yaml
+scrape_configs:
+  - job_name: flight-delay-subgroups
+    scrape_interval: 5m
+    static_configs:
+      - targets: ["127.0.0.1:9109"]
+```
+
+**Referência:** a que vem no repositório é provisória (modelo local com a configuração de produção; ver o campo `model.source`). Gera a do campeão no ambiente de treino, que tem os dados e acesso ao MLflow, e faz commit do ficheiro. Volta a gerá-la sempre que o campeão mudar:
+
+```bash
+docker run --rm --network host -v /home/admin/data:/app/data \
+  -e MLFLOW_TRACKING_URI=http://localhost:5000 \
+  -e MLFLOW_TRACKING_USERNAME=... -e MLFLOW_TRACKING_PASSWORD=... \
+  -v "$PWD/src/monitoring:/app/out" \
+  <imagem de treino> python -m src.monitoring.subgroups reference --out /app/out/subgroup_reference.json
+```
+
 ## Problemas comuns
 
 | O que acontece | Causa provável | O que fazer |
