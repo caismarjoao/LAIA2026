@@ -188,6 +188,28 @@ def test_no_data_falls_back_without_failing(store, tmp_path):
     assert lookup.last_stats["flights"] == 4
 
 
+def test_days_of_months_with_different_column_types(tmp_path):
+    """A month with a missing flight number is read as float; it must still join."""
+    year_dir = tmp_path / "raw" / "2024"
+    year_dir.mkdir(parents=True)
+    march = [flight("N1", 10002, 10001, 30 * 1440 + 1380, arr_delay=30.0)]
+    march.append({**flight("N7", 10003, 10004, 600), "OP_CARRIER_FL_NUM": None})
+    pd.DataFrame(march).to_csv(year_dir / "2024_03.csv", index=False)
+    april_flight = flight("N2", 10001, 10003, 31 * 1440 + 180)  # 03:00 on 1 April
+    pd.DataFrame([april_flight]).to_csv(year_dir / "2024_04.csv", index=False)
+    wide = {**CONFIG, "origin_delays": {"window_hours": 3}}
+    build_store(tmp_path / "raw", tmp_path / "store", wide)
+
+    result = FlightLookup.open(tmp_path / "store").features(
+        pd.DataFrame([april_flight])
+    )
+
+    # N1 leaves 23:00 on 31 March, lands 01:00 on 1 April (30 min late),
+    # before the 02:00 cutoff of N2.
+    assert result["ORIGIN_ARR_COUNT"].iloc[0] == 1
+    assert result["ORIGIN_ARR_DELAY_MEAN"].iloc[0] == 30.0
+
+
 def test_order_is_preserved_in_a_mixed_batch(store):
     data = synthetic_day_rows()
     lookup = store(data)

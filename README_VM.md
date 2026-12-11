@@ -497,7 +497,7 @@ O `deploy/docker-compose.vm.yml` monta `~/lookup-store` (ou `$LOOKUP_STORE_DIR`)
 docker exec flight-delay-inference python -m src.inference.lookup benchmark --store /app/lookup --batch 1000
 ```
 
-Num store sintético com ~12 mil voos por dia, um lote de 1000 voos demora ~110 ms (mediana, pandas 2.3.3) e o processo chega a ~300 MB.
+Com o download real (2024-01 a 2026-09: 19,0M voos depois da limpeza, 1004 dias, 240 MB; o `build` demora ~40 s e usa ~1,6 GB), um lote de 1000 voos de dois dias seguidos demora ~160 ms (mediana, p95 ~165 ms, pandas 2.3.3) e o processo chega a ~400 MB. O custo depende do número de **dias** do lote, não do número de voos: um lote espalhado por 25 dias diferentes lê ~1M de linhas e demora ~2,5 s.
 
 ## Problemas comuns
 
