@@ -2,6 +2,8 @@
 
 **Dados de entrada (#57):** o pré-processamento lê só as pastas de `dataset.years` (2022–2023; 2024+ é a fonte do lookup, #61) e só as colunas de `source.columns` em [`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml), que traduz os nomes dos ficheiros PREZIP do BTS (`FlightDate`, `Reporting_Airline`, ...) para os nomes usados no pipeline e na API (`FL_DATE`, `OP_UNIQUE_CARRIER`, ...). Ficheiros que já usam estes nomes são lidos como estão. Com os ficheiros PREZIP, 2022–2023 dá os mesmos 13,3M voos depois da limpeza.
 
+**Lookup (#61):** na inferência, estas features saem de `src/inference/lookup.py`, que aplica as mesmas funções ao download 2024+ guardado em Parquet (um diretório por `FL_DATE`). Ver [`README_VM.md`](../README_VM.md#9-lookup-de-voos-anteriores-61).
+
 Features calculadas a partir de **outros voos** (no pré-processamento, depois de remover cancelados/desviados). Todas usam o mesmo **momento da previsão**: `cutoff = CRS_DEP_TIME − lead_minutes`, definido uma única vez em `prediction.lead_minutes` ([`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml)) – **60 min por defeito** (conservador) até o #89 confirmar quando o leaderboard pede previsões. `ARR_DELAY` só é usado para voos que **já aterraram antes do cutoff** e é sempre removido antes de gravar o Parquet (`remove_after_features`).
 
 ## Avião: voo anterior do mesmo `TAIL_NUM` (Issue #55)

@@ -471,6 +471,34 @@ docker exec flight-delay-inference python -m src.monitoring.alert_demo errors --
 
 Para o relatório, tira screenshots de três sítios: o dashboard **Flight Delay - Alerts** (o alerta "pending" e depois "firing"), a mensagem no Discord e a mensagem "RESOLVED". O Alertmanager pode ser aberto com o túnel SSH (`-L 9093:127.0.0.1:9093`) em <http://localhost:9093>, onde também se pode silenciar um alerta durante uma manutenção.
 
+## 9. Lookup de voos anteriores (#61)
+
+As features que usam outros voos (voo anterior do avião #55, chegadas e partidas recentes na origem #54) são calculadas, na inferência, a partir do download BTS guardado num *store* de Parquet (`src/inference/lookup.py`). Aplica as **mesmas funções do treino**, com o mesmo `lead_minutes` e as mesmas janelas (ficam no `manifest.json` do store), e só usa resultados conhecidos antes de `CRS_DEP_TIME - lead_minutes`. Os voos do próprio pedido são sempre retirados do histórico (`FL_DATE`, companhia, nº de voo, origem e hora). Se não houver dados (data fora do download, aeroporto ou avião desconhecidos), nunca falha: contagens e `PREV_LEG_STATUS` ficam a 0 e as restantes features levam a média do treino (`fallback.json`) ou ficam em falta, para o pipeline imputar.
+
+Regra do histórico (`lookup.history` no `bts_flights_config.yaml`, ou `LOOKUP_HISTORY` no contentor), a decidir no #89:
+
+| Valor | O que usa |
+|---|---|
+| `same_day` (por defeito, como no treino) | Os dias `FL_DATE-1` e `FL_DATE`, só com resultados anteriores ao corte |
+| `previous_days` | Só resultados de dias **antes** de `FL_DATE` (regra estrita, se os voos do leaderboard estiverem no download) |
+
+Construir o store (num PC com `data/raw/bts/2024..2026` no formato PREZIP; um mês de cada vez, por isso usa pouca memória) e copiá-lo para a VM:
+
+```bash
+python -m src.inference.lookup build --raw data/raw/bts --out data/lookup
+# médias do treino para as janelas sem dados (Parquet processado com as features ligadas):
+python -m src.inference.lookup fallback --store data/lookup --training data/processed/bts.parquet
+rsync -a data/lookup/ admin@10.17.0.220:~/lookup-store/
+```
+
+O `deploy/docker-compose.vm.yml` monta `~/lookup-store` (ou `$LOOKUP_STORE_DIR`) em `/app/lookup`, só de leitura, e define `LOOKUP_STORE_PATH`. Enquanto a pasta estiver vazia, o lookup fica desligado. Latência e memória para 1000 voos, na VM:
+
+```bash
+docker exec flight-delay-inference python -m src.inference.lookup benchmark --store /app/lookup --batch 1000
+```
+
+Num store sintético com ~12 mil voos por dia, um lote de 1000 voos demora ~110 ms (mediana, pandas 2.3.3) e o processo chega a ~300 MB.
+
 ## Problemas comuns
 
 | O que acontece | Causa provável | O que fazer |
