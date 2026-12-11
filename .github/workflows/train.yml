@@ -11,6 +11,8 @@ on:
     paths:
       - "src/**"
       - "requirements-*.txt"
+      # Lint tools only (CI job "Lint and Security", #49): no retraining.
+      - "!requirements-lint.txt"
       - "docker/Dockerfile.training"
       - ".github/workflows/train.yml"
 

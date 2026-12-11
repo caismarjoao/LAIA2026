@@ -228,7 +228,8 @@ class _MetricsHandler(BaseHTTPRequestHandler):
         pass
 
 
-def make_server(port: int, host: str = "0.0.0.0") -> ThreadingHTTPServer:
+# Loopback only: Prometheus runs on the same host network (deploy/, #49 bandit B104).
+def make_server(port: int, host: str = "127.0.0.1") -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), _MetricsHandler)
     server.metrics_text = render_metrics(None, last_run_ok=False)
     return server

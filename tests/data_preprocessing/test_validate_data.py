@@ -1,4 +1,5 @@
 import pytest
+
 from src.data.validate_data import validate_data
 
 
