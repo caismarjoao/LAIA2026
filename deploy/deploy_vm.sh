@@ -147,7 +147,7 @@ deploy_monitoring() {
     fi
 
     echo "Deploying monitoring (configuration $hash)..."
-    if ! "${COMPOSE[@]}" up -d --no-build prometheus grafana; then
+    if ! "${COMPOSE[@]}" up -d --no-build prometheus grafana monitoring-exporter; then
         echo "WARNING: monitoring containers could not be started"
         return 0
     fi
@@ -158,6 +158,7 @@ deploy_monitoring() {
 
     wait_for_url prometheus http://127.0.0.1:9090/-/ready || true
     wait_for_url grafana http://127.0.0.1:3000/api/health || true
+    wait_for_url monitoring-exporter http://127.0.0.1:9108/metrics || true
 }
 
 # Each deploy pulls a new inference image; without this the old ones fill the

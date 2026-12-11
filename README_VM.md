@@ -292,24 +292,9 @@ docker exec flight-delay-inference python -m src.monitoring.drift_job run \
   --db /app/logs/predictions.db --out /app/logs/drift
 ```
 
-Para o Prometheus, `serve` repete o cálculo a cada `--interval` segundos e expõe as métricas `flight_delay_drift_*` em `:9108/metrics`:
+Na VM não é preciso lançar nada à mão: o contentor `flight-delay-monitoring-exporter`, instalado pelo deploy, repete este cálculo de hora a hora, continua a escrever os mesmos ficheiros em `/app/logs/drift` e expõe as métricas `flight_delay_drift_*` ao Prometheus (ver a [secção 8.5](#85-dashboard-de-desempenho-e-drift)). Os alertas estão em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml).
 
-```bash
-docker exec -d flight-delay-inference python -m src.monitoring.drift_job serve \
-  --db /app/logs/predictions.db --out /app/logs/drift --interval 3600
-```
-
-Configuração de scrape (a juntar à do Prometheus do #60) e alertas em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml):
-
-```yaml
-scrape_configs:
-  - job_name: flight-delay-drift
-    scrape_interval: 5m
-    static_configs:
-      - targets: ["127.0.0.1:9108"]
-```
-
-O `docker exec -d` não sobrevive a um redeploy do contentor: depois de cada deploy, volta a lançar o comando. O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
+O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
 
 
 ## 8. Monitorização: Prometheus e Grafana
@@ -320,6 +305,7 @@ O Prometheus recolhe a cada 15 segundos as métricas da API (`/metrics`), e o Gr
 |---|---|
 | **Grafana** | <http://10.17.0.220:3000>, utilizador `admin`, password no secret `GRAFANA_ADMIN_PASSWORD` |
 | **Dashboard de sistema** | pasta **Flight Delay** → **Flight Delay API - System** (é também a página inicial) |
+| **Dashboard do modelo** | pasta **Flight Delay** → **Flight Delay - Model Performance & Drift** ([secção 8.5](#85-dashboard-de-desempenho-e-drift)) |
 | **Prometheus** | só dentro da VM, em `127.0.0.1:9090` (não tem login, por isso não fica exposto) |
 | **Configuração** | [`deploy/monitoring/`](deploy/monitoring/): scrape, datasource e dashboards em JSON |
 | **Volumes Docker** | `flight-delay-inference_prometheus_data` (90 dias ou 5 GB de histórico) e `flight-delay-inference_grafana_data` (utilizadores e definições) |
@@ -366,45 +352,34 @@ curl -s http://127.0.0.1:9090/-/ready
 curl -s http://127.0.0.1:3000/api/health
 docker logs --tail 50 flight-delay-prometheus
 docker logs --tail 50 flight-delay-grafana
+curl -s http://127.0.0.1:9108/metrics | grep -E 'last_run_success|perf_macro_f1\{'
+docker logs --tail 50 flight-delay-monitoring-exporter
 ```
 
 Tal como o volume das predições, **nunca corras `docker compose down -v` nem `docker volume rm`** nestes volumes.
 
-## 9. Degradação por companhia e aeroporto
+### 8.5. Dashboard de desempenho e drift
 
-O job `src/monitoring/subgroups.py` calcula o macro-F1 `live` de cada companhia e de cada aeroporto de origem na janela do relatório de desempenho (24 h até à última predição com label) e compara-o com a referência do campeão em `src/monitoring/subgroup_reference.json`. Um grupo só é sinalizado se cair **mais do que o global**: `degradação local = (referência − live) do grupo − (referência − live) global`. Limiares: ≥ 0,10 `warn` e ≥ 0,15 `alert`; grupos com menos de 200 voos com label não são avaliados. A calibração está em [`docs/subgroup_monitoring.md`](docs/subgroup_monitoring.md).
+O contentor `flight-delay-monitoring-exporter` corre a mesma imagem da API e lê o mesmo registo de predições (`src/monitoring/exporter.py`). Calcula:
 
-Uma execução (escreve `subgroups_report.json`, `subgroups.csv`, `subgroups_history.csv` e `subgroups.prom` em `--out`):
+- **Desempenho**, a cada 10 minutos, com as labels recebidas em `/labels`: macro-F1, accuracy e a baseline "sempre `on_time`", separados por modo (`live` e `sandbox`). Como as labels chegam no dia seguinte, a "última ronda" são as 24 h de predições até à predição mais recente que já tem label. Os subgrupos (companhia, aeroporto de origem) só aparecem com pelo menos 100 voos com label nessa janela.
+- **Drift**, de hora a hora, como na [secção 7](#7-drift-das-features-de-entrada).
 
-```bash
-docker exec flight-delay-inference python -m src.monitoring.subgroups run \
-  --db /app/logs/predictions.db --out /app/logs/subgroups
-```
+As métricas ficam em `127.0.0.1:9108/metrics` (`flight_delay_perf_*` e `flight_delay_drift_*`), e o Prometheus lê-as a cada minuto (job `monitoring-exporter`).
 
-Para o Prometheus, `serve` expõe as métricas `flight_delay_subgroup_*` em `:9109/metrics`; configuração de scrape (a juntar a [`deploy/monitoring/prometheus/prometheus.yml`](deploy/monitoring/prometheus/prometheus.yml), da secção 8) e alertas em [`monitoring/prometheus/subgroup_alerts.yml`](monitoring/prometheus/subgroup_alerts.yml):
+O dashboard **Flight Delay - Model Performance & Drift** tem um seletor **Mode** (`live` por defeito) e estas secções:
 
-```bash
-docker exec -d flight-delay-inference python -m src.monitoring.subgroups serve \
-  --db /app/logs/predictions.db --out /app/logs/subgroups --interval 3600
-```
+| Secção | O que mostra |
+|---|---|
+| Latest round | Macro-F1, baseline, ganho sobre a baseline, accuracy, voos com label, cobertura de labels e idade da última label |
+| Performance over time | Macro-F1 da última ronda ao longo do tempo e uma tabela com uma linha por dia (ronda) |
+| Delay categories | F1 por categoria, categorias reais vs previstas e a percentagem de cada categoria prevista ao longo do tempo |
+| Subgroups | Mapas de cor da macro-F1 por companhia e pelos 15 piores aeroportos ao longo do tempo, e tabelas por companhia, aeroporto e versão do modelo |
+| Input drift | Estado do drift, PSI por feature (agora e ao longo do tempo, com os limiares 0,1 e 0,25), estado por feature e categorias nunca vistas |
 
-```yaml
-scrape_configs:
-  - job_name: flight-delay-subgroups
-    scrape_interval: 5m
-    static_configs:
-      - targets: ["127.0.0.1:9109"]
-```
+Os valores ao longo do tempo vêm do histórico do Prometheus, por isso só existem a partir do momento em que o exportador começou a correr. A tabela por dia é calculada a partir do registo e mostra logo todos os dias com labels (últimos 60).
 
-**Referência:** a que vem no repositório é provisória (modelo local com a configuração de produção; ver o campo `model.source`). Gera a do campeão no ambiente de treino, que tem os dados e acesso ao MLflow, e faz commit do ficheiro. Volta a gerá-la sempre que o campeão mudar:
-
-```bash
-docker run --rm --network host -v /home/admin/data:/app/data \
-  -e MLFLOW_TRACKING_URI=http://localhost:5000 \
-  -e MLFLOW_TRACKING_USERNAME=... -e MLFLOW_TRACKING_PASSWORD=... \
-  -v "$PWD/src/monitoring:/app/out" \
-  <imagem de treino> python -m src.monitoring.subgroups reference --out /app/out/subgroup_reference.json
-```
+Para o relatório: escolhe o período no canto superior direito e usa **Share** → **Export** → **PNG**, ou faz uma captura de ecrã do browser.
 
 ## Problemas comuns
 
@@ -415,5 +390,6 @@ docker run --rm --network host -v /home/admin/data:/app/data \
 | Erro `401` ou de autenticação no treino | Credenciais erradas no `.env` | Confirma o `MLFLOW_TRACKING_USERNAME` e o `MLFLOW_TRACKING_PASSWORD` |
 | `ModuleNotFoundError: No module named 'src'` | Corrido da pasta errada ou sem `-m` | Corre `python -m src.models.train` na raiz do repositório |
 | `FileNotFoundError` em `bts.parquet` | Faltam os dados processados | Segue o [passo 4.3](#43-confirmar-que-tens-os-dados) |
-| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 7.1](#81-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 7.2](#82-abrir-o-grafana) |
+| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 8.1](#81-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 8.2](#82-abrir-o-grafana) |
 | Painéis do Grafana sem dados | O Prometheus não consegue ler a API | Em **Status** → **Targets** do Prometheus, o job `inference` tem de estar **UP**; confirma `curl http://127.0.0.1:8080/metrics` na VM |
+| Dashboard do modelo vazio | Ainda não há labels para o modo escolhido, ou o exportador está parado | No dashboard, vê **Performance job** e **Exporter**; na VM, `docker logs --tail 50 flight-delay-monitoring-exporter` |
