@@ -36,7 +36,7 @@ jobs:
             -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
-            -e TRAIN_FRACTION=0.5 \
+            -e TRAIN_FRACTION=0.1 \
             flight-train:${{ github.sha }} python -m src.models.train_model
 
       - name: Guardar artefactos
