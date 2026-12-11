@@ -1,0 +1,31 @@
+# Alertas de degradação local por companhia / aeroporto de origem (Issue #71).
+# Métricas expostas por `python -m src.monitoring.subgroups serve` (porta 9109).
+# Os limiares (0.10 warn / 0.15 alert de degradação local do macro-F1, com pelo
+# menos 200 voos com label) estão em src/monitoring/subgroups.py e saem como
+# flight_delay_subgroup_threshold; aqui só se reage ao estado já calculado.
+groups:
+  - name: flight-delay-subgroup-degradation
+    rules:
+      - alert: SubgroupDegradationWarn
+        expr: flight_delay_subgroup_status == 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.kind }} {{ $labels.group }}: macro-F1 caiu 0.10 a mais do que o global"
+
+      - alert: SubgroupDegradationAlert
+        expr: flight_delay_subgroup_status == 2
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.kind }} {{ $labels.group }}: macro-F1 caiu 0.15 a mais do que o global"
+
+      - alert: SubgroupJobFailing
+        expr: flight_delay_subgroup_last_run_success == 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "O job de subgrupos falhou nas últimas execuções (ver logs do contentor)"
