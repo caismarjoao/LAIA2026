@@ -47,13 +47,17 @@ jobs:
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
 
       # Fluxo completo: os 3 modelos de configs/models.yaml comparados com
-      # TRAIN_FRACTION e o vencedor retreinado com 100% dos dados (treino + teste).
-      # MODO RÁPIDO (só o HGB e retreino com 10%, para treinos curtos): descomentar
-      # as três linhas seguintes.
+      # TRAIN_FRACTION e o vencedor retreinado com REFIT_FRACTION de todos os dados
+      # (treino + teste).
+      # REFIT_FRACTION=0.35 (4,6M voos): o retreino com 100% (13,3M voos) morre
+      # sem memória na VM (exit 137): o pré-processamento produz uma matriz float64
+      # de 4 GB e o early stopping do HGB copia-a. 0.35 fica abaixo dos 4,9M voos
+      # com que a seleção (TRAIN_FRACTION=0.5) já treina neste mesmo job.
+      # MODO RÁPIDO (só o HGB e retreino com 10%): TRAIN_MODELS e REFIT_FRACTION "0.1".
       - name: Treino
-        # env:
-        #   TRAIN_MODELS: hist_gradient_boosting
-        #   REFIT_FRACTION: "0.1"
+        env:
+          REFIT_FRACTION: "0.35"
+          # TRAIN_MODELS: hist_gradient_boosting
         run: |
           mkdir -p outputs
           # "-e VAR" sem valor só passa a variável se estiver definida acima;
