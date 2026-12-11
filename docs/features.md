@@ -1,5 +1,7 @@
 # Features
 
+**Dados de entrada (#57):** o pré-processamento lê só as pastas de `dataset.years` (2022–2023; 2024+ é a fonte do lookup, #61) e só as colunas de `source.columns` em [`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml), que traduz os nomes dos ficheiros PREZIP do BTS (`FlightDate`, `Reporting_Airline`, ...) para os nomes usados no pipeline e na API (`FL_DATE`, `OP_UNIQUE_CARRIER`, ...). Ficheiros que já usam estes nomes são lidos como estão. Com os ficheiros PREZIP, 2022–2023 dá os mesmos 13,3M voos depois da limpeza.
+
 Features calculadas a partir de **outros voos** (no pré-processamento, depois de remover cancelados/desviados). Todas usam o mesmo **momento da previsão**: `cutoff = CRS_DEP_TIME − lead_minutes`, definido uma única vez em `prediction.lead_minutes` ([`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml)) – **60 min por defeito** (conservador) até o #89 confirmar quando o leaderboard pede previsões. `ARR_DELAY` só é usado para voos que **já aterraram antes do cutoff** e é sempre removido antes de gravar o Parquet (`remove_after_features`).
 
 ## Avião: voo anterior do mesmo `TAIL_NUM` (Issue #55)
@@ -56,7 +58,7 @@ Para cada voo, as **chegadas ao seu `ORIGIN` que já aterraram** na janela `[cut
 | `ORIGIN_ARR_DELAYED_SHARE` | % com `ARR_DELAY ≥ 15` min |
 
 ### Decisões
-- **Chegadas, não partidas:** o download BTS não tem `DEP_DELAY`/`DEP_TIME`, por isso não se sabe quando as outras partidas saíram realmente. Se o #57 passar a incluir essas colunas, pode acrescentar-se a versão com partidas.
+- **Chegadas, não partidas:** o download BTS antigo não tinha `DEP_DELAY`/`DEP_TIME`, por isso não se sabia quando as outras partidas saíram realmente. O download do #57 (ficheiros PREZIP) já as tem: `DEP_TIME`, `DEP_DELAY`, `TAXI_OUT` e `LATE_AIRCRAFT_DELAY` são lidas (`source.columns`) e, tal como `ARR_DELAY`, removidas antes de gravar (`remove_after_features`). A versão com partidas pode ser acrescentada com as mesmas regras anti-leakage.
 - **Anti-leakage:** só chegadas com hora **real** de aterragem antes do cutoff (uma chegada atrasada que ainda não aterrou é ignorada); o próprio voo parte de `ORIGIN`, por isso nunca é uma dessas chegadas.
 - **Fusos horários:** a aterragem em `ORIGIN` e a partida de `ORIGIN` são horas locais do mesmo aeroporto → comparam-se diretamente (não é preciso converter para UTC).
 - **Sem chegadas na janela** (12% dos voos, sobretudo de madrugada): `ORIGIN_ARR_COUNT = 0` funciona como indicador; o imputer trata os valores em falta.

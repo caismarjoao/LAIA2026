@@ -40,10 +40,15 @@ def preprocess_data(
     output_path: PathLike,
 ) -> pd.DataFrame:
     """Load, validate and save the processed BTS flight data as Parquet."""
-    data = merge_csv_bts_flight(data_path)
-
     # LOAD CONFIG
     config = load_config(config_path)
+
+    # LOAD RAW DATA: only the configured years and columns (#57, #68)
+    data = merge_csv_bts_flight(
+        data_path,
+        years=config.get("dataset", {}).get("years"),
+        columns=config.get("source", {}).get("columns"),
+    )
 
     # VALIDATE DATA
     validate_data(data, config)

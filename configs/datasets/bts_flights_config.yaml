@@ -2,9 +2,51 @@ dataset:
   name: "bts_flights"
   path: "./../../data/raw/bts"
   source: "Bureau of Transportation Statistics"
+  # Only these year folders of data/raw/bts are read. 2024+ is the lookup
+  # source for inference (#61) and must never reach training (#68).
   years:
     - 2022
     - 2023
+
+# Columns read from the raw monthly files (#57). Keys: names in the BTS PREZIP
+# files (On_Time_Reporting_Carrier_On_Time_Performance, 109 columns); values:
+# the names used everywhere else (pipeline, API, leakage allowlist in
+# src/inference/contract.py). Files that already use the values (TranStats
+# form downloads) are read as they are. No other column is ever loaded.
+source:
+  columns:
+    # Model / API input (known before departure)
+    FlightDate: FL_DATE
+    Reporting_Airline: OP_UNIQUE_CARRIER
+    Tail_Number: TAIL_NUM
+    Flight_Number_Reporting_Airline: OP_CARRIER_FL_NUM
+    OriginAirportID: ORIGIN_AIRPORT_ID
+    DestAirportID: DEST_AIRPORT_ID
+    CRSDepTime: CRS_DEP_TIME
+    Distance: DISTANCE
+    # Calendar (the model derives it from FL_DATE)
+    Year: YEAR
+    Quarter: QUARTER
+    Month: MONTH
+    DayofMonth: DAY_OF_MONTH
+    DayOfWeek: DAY_OF_WEEK
+    # Schedule, used by the features from other flights (#54, #55)
+    CRSArrTime: CRS_ARR_TIME
+    CRSElapsedTime: CRS_ELAPSED_TIME
+    # IATA airport codes (time zones, #89)
+    Origin: ORIGIN
+    Dest: DEST
+    # Filters and target
+    Cancelled: CANCELLED
+    Diverted: DIVERTED
+    ArrDelayMinutes: ARR_DELAY_NEW
+    # Outcomes: only usable for OTHER flights already known at prediction
+    # time, never for the flight itself (see remove_after_features)
+    ArrDelay: ARR_DELAY
+    DepTime: DEP_TIME
+    DepDelay: DEP_DELAY
+    TaxiOut: TAXI_OUT
+    LateAircraftDelay: LATE_AIRCRAFT_DELAY
 
 schema:
   required_columns:
@@ -32,9 +74,15 @@ schema:
       - FLIGHTS
       - ARR_TIME
     # Needed by the features that look at other flights (only outcomes known
-    # before the prediction time), then always dropped before saving.
+    # before the prediction time), then always dropped before saving. They may
+    # be missing (e.g. LATE_AIRCRAFT_DELAY is only filled for late flights), so
+    # they never cause a flight to be dropped.
     remove_after_features:
       - ARR_DELAY
+      - DEP_TIME
+      - DEP_DELAY
+      - TAXI_OUT
+      - LATE_AIRCRAFT_DELAY
 
 # When the prediction is made: CRS_DEP_TIME - lead_minutes. Shared by every
 # feature that uses other flights' outcomes (and by the lookup service, #61).

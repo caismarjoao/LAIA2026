@@ -1,7 +1,7 @@
 """Utilities for loading data files and configuration."""
 
 from pathlib import Path
-from typing import Any, Mapping, Union
+from typing import Any, Callable, Mapping, Optional, Union
 
 import pandas as pd
 import yaml
@@ -10,8 +10,10 @@ PathLike = Union[str, Path]
 Config = Mapping[str, Any]
 
 
-def load_csv(path: PathLike) -> pd.DataFrame:
-    """Load one CSV file into a DataFrame."""
+def load_csv(
+    path: PathLike, usecols: Optional[Callable[[str], bool]] = None
+) -> pd.DataFrame:
+    """Load one CSV file into a DataFrame (only the columns accepted by `usecols`)."""
     csv_path = Path(path)
 
     if not csv_path.exists():
@@ -21,7 +23,7 @@ def load_csv(path: PathLike) -> pd.DataFrame:
     if csv_path.suffix.lower() != ".csv":
         raise ValueError(f"Expected a CSV file, got: {csv_path}")
 
-    return pd.read_csv(csv_path)
+    return pd.read_csv(csv_path, usecols=usecols)
 
 
 def load_config(path: PathLike) -> Config:
