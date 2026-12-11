@@ -15,6 +15,15 @@ scrape_configs:
         labels:
           service: flight-delay-inference
 
+  # Live performance and drift (src/monitoring/exporter.py, issue #75). The
+  # values change every 10 min (performance) and 1 h (drift).
+  - job_name: monitoring-exporter
+    scrape_interval: 60s
+    static_configs:
+      - targets: ["127.0.0.1:9108"]
+        labels:
+          service: flight-delay-monitoring-exporter
+
   - job_name: prometheus
     static_configs:
       - targets: ["127.0.0.1:9090"]
