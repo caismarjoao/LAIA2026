@@ -157,6 +157,10 @@ Cada treino (`python -m src.models.train_model`, também corrido pelo workflow *
 2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção.
 3. **Registo:** o modelo retreinado é registado como uma nova versão de `flight-delay-classifier`.
 
+Em cada treino é também avaliado, no mesmo teste, o **baseline "sempre `on_time`"** (run `baseline_always_on_time`, `stage=baseline`). Serve só de referência: aparece na `comparison/models.csv` com `selected=False`, mas nunca é escolhido nem registado. Prevê sempre a classe maioritária, por isso tem accuracy alta (~70%) mas macro-F1 baixo (~0.29); um modelo só acrescenta valor se o superar.
+
+**Métrica principal:** o macro-F1 (`test_f1_macro`), a métrica do leaderboard, é usado na seleção, na promoção a `champion` e na monitorização. Dá o mesmo peso às três classes, por isso só sobe se o modelo detetar de facto os atrasos.
+
 **Nome e versões.** Há um único modelo registado, `flight-delay-classifier` (variável `MODEL_NAME`). Cada treino cria uma versão nova (1, 2, 3, …), que nunca é alterada nem apagada.
 
 **Aliases** (nomes que apontam para uma versão e mudam de sítio):
@@ -173,6 +177,8 @@ Cada treino (`python -m src.models.train_model`, também corrido pelo workflow *
 | `model_name` | Algoritmo (ex.: `hist_gradient_boosting`) |
 | `test_f1_macro`, `test_accuracy`, `test_balanced_accuracy`, `test_f1_weighted` | Métricas de teste do run de seleção |
 | `selection_metric` | Métrica usada para escolher e promover (`test_f1_macro`) |
+| `baseline_test_f1_macro`, `test_f1_macro_vs_baseline`, `baseline_run_id` | Macro-F1 do baseline "sempre `on_time`" no mesmo teste e ganho do modelo sobre ele |
+| `live_macro_f1`, `live_baseline_macro_f1`, `live_macro_f1_vs_baseline`, `live_accuracy`, `live_n_labelled`, `live_labelled_from`, `live_labelled_until`, `live_updated_at` | Desempenho real em produção (tráfego `live` com labels), escritas pelo `performance.py --log-to-mlflow` (secção 6); o `sandbox` usa o prefixo `sandbox_` |
 | `selection_run_id` | Run onde essas métricas foram medidas |
 | `refit_run_id` | Run que treinou o modelo registado |
 | `parent_run_id` | Run pai do treino (tabela de comparação) |
@@ -254,6 +260,13 @@ docker cp flight-delay-inference:/app/logs/reports ./reports
 | `by_carrier.csv`, `by_origin.csv` | Por companhia e por aeroporto de origem, piores primeiro; só grupos com pelo menos `--min-samples` voos com label (100) |
 
 As labels `live` só chegam no dia seguinte aos voos, por isso a janela termina na última predição que já tem label. Para ver o `sandbox`: `--mode sandbox`.
+
+Para guardar o macro-F1 live no MLflow, junta `--log-to-mlflow`. Cada versão do modelo que serviu tráfego com labels fica com as tags `live_*` (métricas de todas as predições dessa versão com label, e o baseline nos mesmos voos), ao lado do `test_f1_macro` da mesma versão em **Models → flight-delay-classifier**. As tags são substituídas em cada execução; a evolução por dia continua no `over_time.csv`.
+
+```bash
+docker exec flight-delay-inference python -m src.monitoring.performance \
+    --db /app/logs/predictions.db --out /app/logs/reports --log-to-mlflow
+```
 
 Para analisar no teu computador, cria primeiro uma cópia consistente. Não copies só o `predictions.db`: os registos mais recentes podem ainda estar no ficheiro `-wal`.
 

@@ -12,8 +12,14 @@ macro-F1 (the leaderboard metric), accuracy and per-class metrics:
 Every block is compared with the always-on_time baseline computed on the same
 flights. Windows use the prediction time (`predictions.received_at`, UTC).
 
+With --log-to-mlflow (Issue #95), the all-time metrics of each model version are
+also written as tags of that version in the MLflow Model Registry, prefixed with
+the traffic mode (live_macro_f1, live_baseline_macro_f1, live_n_labelled, ...), so
+the registry shows the live macro-F1 next to the test macro-F1 of the version.
+
 CLI (writes report.json and CSV tables to --out):
   python -m src.monitoring.performance --db /app/logs/predictions.db --out reports/
+  [--log-to-mlflow]   (uses MLFLOW_TRACKING_URI and its credentials)
 """
 
 import argparse
@@ -38,7 +44,7 @@ GROUPS = {
 }
 
 _QUERY = """
-SELECT p.request_id, p.instance_index, p.received_at, p.model_version,
+SELECT p.request_id, p.instance_index, p.received_at, p.model_name, p.model_version,
        p.op_unique_carrier, p.origin_airport_id, p.prediction, l.label
 FROM predictions p
 LEFT JOIN labels l USING (request_id, instance_index)
@@ -152,6 +158,54 @@ def build_report(
     return report, tables
 
 
+def version_tags(
+    df: pd.DataFrame, mode: str, updated_at=None
+) -> dict[tuple[str, str], dict[str, str]]:
+    """Tags for each (model_name, model_version) from all its labelled predictions.
+
+    Keys are prefixed with the traffic mode, so a sandbox report never overwrites
+    the live tags. `labelled_from`/`labelled_until` give the prediction-time range
+    the metrics cover (useful to evaluate a model only on flights after its data).
+    """
+    labelled = df[df["label"].notna()]
+    updated_at = pd.Timestamp(updated_at or pd.Timestamp.now(tz="UTC")).isoformat()
+    tags = {}
+    for (name, version), g in labelled.groupby(["model_name", "model_version"]):
+        m = classification_metrics(g["label"], g["prediction"])
+        tags[(str(name), str(version))] = {
+            f"{mode}_macro_f1": str(m["macro_f1"]),
+            f"{mode}_baseline_macro_f1": str(m["baseline_macro_f1"]),
+            f"{mode}_macro_f1_vs_baseline": str(m["macro_f1_vs_baseline"]),
+            f"{mode}_accuracy": str(m["accuracy"]),
+            f"{mode}_n_labelled": str(m["n"]),
+            f"{mode}_labelled_from": g["received_at"].min().isoformat(),
+            f"{mode}_labelled_until": g["received_at"].max().isoformat(),
+            f"{mode}_updated_at": updated_at,
+        }
+    return tags
+
+
+def log_to_mlflow(tags_by_version: dict, client=None) -> list[tuple[str, str]]:
+    """Write the tags on each registered version; returns the versions updated.
+
+    A version missing from the registry (e.g. deleted) is reported and skipped.
+    """
+    from mlflow import MlflowClient
+    from mlflow.exceptions import MlflowException
+
+    client = client or MlflowClient()
+    updated = []
+    for (name, version), tags in tags_by_version.items():
+        try:
+            for key, value in tags.items():
+                client.set_model_version_tag(name, version, key, value)
+        except MlflowException as e:
+            print(f"  AVISO: {name} versão {version} não atualizada no MLflow: {e}")
+            continue
+        updated.append((name, version))
+    return updated
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", required=True, help="prediction log (SQLite)")
@@ -160,6 +214,11 @@ def main(argv=None):
     parser.add_argument("--window-hours", type=float, default=DEFAULT_WINDOW_HOURS)
     parser.add_argument("--min-samples", type=int, default=DEFAULT_MIN_SAMPLES)
     parser.add_argument("--freq", default="D", help="pandas period for over_time")
+    parser.add_argument(
+        "--log-to-mlflow",
+        action="store_true",
+        help="write each version's metrics as tags in the MLflow Model Registry",
+    )
     args = parser.parse_args(argv)
 
     df = load_predictions(args.db, args.mode)
@@ -185,6 +244,11 @@ def main(argv=None):
             f"baseline (sempre on_time) {w['baseline_macro_f1']:.4f}"
         )
     print(f"Relatório em {out}/")
+
+    if args.log_to_mlflow:
+        updated = log_to_mlflow(version_tags(df, args.mode))
+        listed = ", ".join(f"{n} v{v}" for n, v in updated) or "nenhuma"
+        print(f"Tags {args.mode}_* escritas no MLflow: {listed}")
 
 
 if __name__ == "__main__":
