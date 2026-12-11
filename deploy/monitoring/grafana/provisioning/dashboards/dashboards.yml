@@ -1,0 +1,15 @@
+# Dashboards loaded from the repository (issue #60).
+# The JSON files are the source of truth: edits made in the Grafana UI are not
+# saved. To change a dashboard, export its JSON from Grafana, replace the file
+# in deploy/monitoring/grafana/dashboards and deploy.
+apiVersion: 1
+
+providers:
+  - name: flight-delay
+    folder: Flight Delay
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 60
+    options:
+      path: /etc/grafana/dashboards
