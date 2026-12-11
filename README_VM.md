@@ -227,7 +227,7 @@ python -m src.models.promote_model <versao>
 | `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
 | `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
 
-> **Modo rápido:** o `.github/workflows/train.yml` corre o fluxo completo (os 3 modelos comparados com `TRAIN_FRACTION=0.5` e o vencedor retreinado com `REFIT_FRACTION=0.5`: com 100%, 13M voos, o retreino é morto por falta de memória na VM). Para treinos curtos (só o HGB e retreino com 10%), troca no bloco `env` do passo **Treino** a linha `REFIT_FRACTION: "0.5"` pelas duas comentadas (`TRAIN_MODELS` e `REFIT_FRACTION`).
+> **No workflow:** nos **merges** (push na `main`), o `.github/workflows/train.yml` corre em modo rápido: só o HGB, com `TRAIN_FRACTION=0.1` e `REFIT_FRACTION=0.1`, porque cada merge em `src/` volta a treinar. No **treino manual** (**Actions** → **Train** → **Run workflow**) e no retreino pedido por API (`repository_dispatch`), corre o fluxo completo: os 3 modelos com `TRAIN_FRACTION=0.5` e o vencedor retreinado com `REFIT_FRACTION=0.5`. Não uses `REFIT_FRACTION=1.0` na VM: com 13,3M voos o retreino morre sem memória (`exit 137`), porque a matriz pré-processada tem 4 GB em `float64` e o early stopping do HGB copia-a. Em qualquer dos casos, o retreino só corre se o quality gate promover o candidato.
 
 ## 6. Consultar o registo de pedidos e predições
 
