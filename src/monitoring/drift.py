@@ -11,7 +11,7 @@ The comparison input is a DataFrame with the API input features (MODEL_FEATURES)
 logged production requests of one window, already filtered to live traffic.
 
 CLI:
-  python -m src.monitoring.drift reference [--out models/drift_reference.json]
+  python -m src.monitoring.drift reference [--out src/monitoring/drift_reference.json]
   python -m src.monitoring.drift compare --current window.parquet [--reference ...] [--out report.json]
   python -m src.monitoring.drift backtest     # monthly windows after SPLIT_DATE vs training reference
 """
@@ -55,7 +55,8 @@ SUMMARY_COLUMNS = [
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = PROJECT_ROOT / "data" / "processed" / "bts.parquet"
-DEFAULT_REFERENCE = PROJECT_ROOT / "models" / "drift_reference.json"
+# Inside src/ so the reference ships in the inference image used by the drift job.
+DEFAULT_REFERENCE = PROJECT_ROOT / "src" / "monitoring" / "drift_reference.json"
 DEFAULT_SPLIT_DATE = "2023-07-01"
 
 
