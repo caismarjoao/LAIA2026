@@ -38,6 +38,7 @@ from pathlib import Path
 
 import joblib
 import mlflow
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 from dotenv import load_dotenv
@@ -82,7 +83,7 @@ from src.models.promotion import evaluate_champion
 from src.models.split import (
     DEFAULT_SPLIT_DATE,
     random_split_comparison,
-    temporal_date_split,
+    temporal_date_split_sampled,
 )
 from src.models.tracking import (
     feature_spec,
@@ -291,6 +292,21 @@ def pipeline_for(name: str, params: dict, features: dict):
     )
 
 
+def iso_dates(values: pd.Series, format=None) -> np.ndarray:
+    """Datas como texto YYYY-MM-DD, convertendo cada data diferente uma só vez.
+
+    Há ~730 datas para 13M voos: converter voo a voo cria 13M textos (~0,9 GB
+    em pandas 2) e é lento; assim, os voos do mesmo dia partilham o mesmo texto.
+    Valores em falta ficam NaN, como com pd.to_datetime(...).dt.strftime.
+    """
+    codes, uniques = pd.factorize(values)
+    parsed = pd.to_datetime(
+        pd.Series(uniques.astype(str) if format else uniques), format=format
+    )
+    formatted = parsed.dt.strftime("%Y-%m-%d").to_numpy(dtype=object)
+    return np.append(formatted, np.nan)[codes]  # código -1 (em falta) -> NaN
+
+
 def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
     """Lê o Parquet pré-processado com as colunas de entrada do modelo e o alvo."""
     available_cols = set(pq.read_schema(data_path).names)
@@ -301,7 +317,7 @@ def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
             dict.fromkeys(input_features + list(extra_columns) + ["DELAY_CLASS"])
         )
         df = pd.read_parquet(data_path, columns=read_cols)
-        df["FL_DATE"] = pd.to_datetime(df["FL_DATE"]).dt.strftime("%Y-%m-%d")
+        df["FL_DATE"] = iso_dates(df["FL_DATE"])
     else:
         read_cols = list(
             dict.fromkeys(
@@ -311,9 +327,10 @@ def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
             )
         )
         df = pd.read_parquet(data_path, columns=read_cols)
-        df["FL_DATE"] = pd.to_datetime(
-            dict(year=df["YEAR"], month=df["MONTH"], day=df["DAY_OF_MONTH"])
-        ).dt.strftime("%Y-%m-%d")
+        df["FL_DATE"] = iso_dates(
+            df["YEAR"] * 10000 + df["MONTH"] * 100 + df["DAY_OF_MONTH"],
+            format="%Y%m%d",
+        )
 
     # #68: o período de avaliação (leaderboard) nunca entra no treino.
     if (df["FL_DATE"] >= EVALUATION_START).any():
@@ -831,9 +848,21 @@ def main():
         train_df, test_df, datas_split = random_split_comparison(
             df, test_size=0.25, random_state=RANDOM_STATE
         )
+        total_treino = len(train_df)
+        # Amostra aleatória apenas dentro do conjunto de treino (nunca toca na validação)
+        train_df = train_df.sample(frac=TRAIN_FRACTION, random_state=RANDOM_STATE)
     else:
         print(f"2. A executar Split Temporal por data (corte em {SPLIT_DATE})...")
-        train_df, test_df, datas_split = temporal_date_split(df, split_date=SPLIT_DATE)
+        # Divide e tira a amostra do treino sem copiar a tabela inteira (memória da VM)
+        train_df, test_df, datas_split, total_treino = temporal_date_split_sampled(
+            df,
+            split_date=SPLIT_DATE,
+            train_fraction=TRAIN_FRACTION,
+            random_state=RANDOM_STATE,
+        )
+    # Os dados do retreino só são lidos depois da seleção e do gate (load_refit_data)
+    del df
+    gc.collect()
 
     print(
         f"   -> Treino: {datas_split['train_start_date']} a {datas_split['train_end_date']}"
@@ -842,18 +871,13 @@ def main():
         f"   -> Validação/Teste: {datas_split['val_start_date']} a {datas_split['val_end_date']}"
     )
 
-    X_train = train_df[features["columns"]]
-    y_train = train_df["DELAY_CLASS"]
-    X_test = test_df[features["columns"]]
-    y_test = test_df["DELAY_CLASS"]
-
-    # Amostra aleatória apenas dentro do conjunto de treino (nunca toca na validação)
-    total_treino = len(X_train)
-    X_train = X_train.sample(frac=TRAIN_FRACTION, random_state=RANDOM_STATE)
-    y_train = y_train.loc[X_train.index]
-
-    # Os dados do retreino só são lidos depois da seleção e do gate (load_refit_data)
-    del df, train_df, test_df
+    y_train = train_df.pop("DELAY_CLASS")
+    y_test = test_df.pop("DELAY_CLASS")
+    # Sem cópia quando as colunas já são as do modelo (o caso normal)
+    columns = features["columns"]
+    X_train = train_df if list(train_df.columns) == columns else train_df[columns]
+    X_test = test_df if list(test_df.columns) == columns else test_df[columns]
+    del train_df, test_df
     print(
         f"   -> Treino: {len(X_train)} voos ({TRAIN_FRACTION:.0%} de {total_treino}) | Validação: {len(X_test)} voos"
     )
