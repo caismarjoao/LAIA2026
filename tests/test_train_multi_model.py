@@ -65,6 +65,7 @@ def _run_training(tmp_path, monkeypatch):
         # Runs de seleção (um por modelo) e o run de retreino do vencedor
         "children": runs[is_child & (runs["tags.stage"] == "selection")],
         "refit": runs[is_child & (runs["tags.stage"] == "refit")],
+        "baseline": runs[is_child & (runs["tags.stage"] == "baseline")],
     }
 
 
@@ -73,11 +74,12 @@ def test_one_parent_and_one_nested_run_per_model(trained):
     assert len(parent) == 1
     assert sorted(children["params.model_name"]) == sorted(MODELS)
     assert (children["tags.mlflow.parentRunId"] == parent["run_id"].iloc[0]).all()
-    # Só o run de retreino fica fora dos de seleção
+    # Fora dos de seleção ficam só o retreino e o baseline
     assert len(trained["refit"]) == 1
-    assert len(parent) + len(children) + len(trained["refit"]) == len(
-        mlflow.search_runs(experiment_names=[train_model.MLFLOW_EXPERIMENT])
-    )
+    assert len(trained["baseline"]) == 1
+    assert len(parent) + len(children) + len(trained["refit"]) + len(
+        trained["baseline"]
+    ) == len(mlflow.search_runs(experiment_names=[train_model.MLFLOW_EXPERIMENT]))
 
 
 def test_every_model_uses_the_same_split_and_seed(trained):
@@ -127,10 +129,14 @@ def test_parent_logs_comparison_table(trained):
     parent_id = trained["parent"]["run_id"].iloc[0]
     csv = mlflow.artifacts.load_text(f"runs:/{parent_id}/comparison/models.csv")
     table = pd.read_csv(io.StringIO(csv))
-    assert sorted(table["model"]) == sorted(MODELS)
+    baseline = train_model.BASELINE_NAME
+    assert sorted(table["model"]) == sorted(MODELS + [baseline])
     assert table["test_f1_macro"].is_monotonic_decreasing
-    assert set(table["run_id"]) == set(trained["children"]["run_id"])
+    assert set(table["run_id"]) == set(trained["children"]["run_id"]) | set(
+        trained["baseline"]["run_id"]
+    )
     assert table["selected"].sum() == 1
+    assert not table.loc[table["model"] == baseline, "selected"].item()
 
 
 def test_every_run_is_traceable_to_code_and_data(trained):
@@ -214,6 +220,48 @@ def _expected_best(children):
     return children.set_index("run_id").loc[expected_id], expected_id
 
 
+def test_baseline_always_on_time_is_logged_as_reference(trained):
+    """Issue #95: baseline trivial no mesmo teste, com as mesmas métricas."""
+    baseline = trained["baseline"].iloc[0]
+    selection = trained["children"].iloc[0]
+    parent = trained["parent"].iloc[0]
+
+    assert baseline["tags.model_name"] == train_model.BASELINE_NAME
+    assert baseline["tags.mlflow.parentRunId"] == parent["run_id"]
+    assert baseline["params.n_val"] == selection["params.n_val"]
+    assert baseline["params.val_start_date"] == selection["params.val_start_date"]
+
+    # Prever sempre on_time: accuracy = proporção de on_time no teste, recall 1 só nessa classe
+    assert baseline["metrics.test_accuracy"] == pytest.approx(
+        baseline["metrics.test_class_share_0"]
+    )
+    assert baseline["metrics.test_recall_class_0"] == 1.0
+    f1_on_time = baseline["metrics.test_f1_class_0"]
+    assert baseline["metrics.test_f1_macro"] == pytest.approx(f1_on_time / 3)
+
+    client = MlflowClient()
+    evaluation = {
+        a.path for a in client.list_artifacts(baseline["run_id"], "evaluation")
+    }
+    assert "evaluation/confusion_matrix.png" in evaluation
+    # Nunca é registado: não tem modelo guardado
+    assert not client.list_artifacts(baseline["run_id"], "model")
+
+    assert parent["tags.baseline_run_id"] == baseline["run_id"]
+    assert parent["metrics.baseline_test_f1_macro"] == pytest.approx(
+        baseline["metrics.test_f1_macro"]
+    )
+    assert parent["metrics.best_test_f1_macro_vs_baseline"] == pytest.approx(
+        parent["metrics.best_test_f1_macro"] - baseline["metrics.test_f1_macro"]
+    )
+
+
+def test_baseline_is_never_selected():
+    rows = [_row("hgb", 0.20, 16)]
+    best = train_model.select_best(rows)
+    assert best["run_id"] == "hgb"  # o baseline não entra nas linhas de seleção
+
+
 def test_best_model_is_selected(trained):
     best, expected_id = _expected_best(trained["children"])
     parent = trained["parent"].iloc[0]
@@ -278,6 +326,14 @@ def test_registered_version_is_the_refit_model_with_tags(trained):
     assert tags["refit_date_range"] == (
         f"{refit['params.refit_start_date']}..{refit['params.refit_end_date']}"
     )
+    baseline = trained["baseline"].iloc[0]
+    assert tags["baseline_run_id"] == baseline["run_id"]
+    assert float(tags["baseline_test_f1_macro"]) == pytest.approx(
+        baseline["metrics.test_f1_macro"]
+    )
+    assert float(tags["test_f1_macro_vs_baseline"]) == pytest.approx(
+        best["metrics.test_f1_macro"] - baseline["metrics.test_f1_macro"]
+    )
 
     # Primeira versão: fica staging e, sem champion anterior, também champion
     for alias in ("staging", "champion"):
@@ -288,6 +344,9 @@ def test_registered_version_is_the_refit_model_with_tags(trained):
     assert summary["selection_run_id"] == expected_id
     assert summary["refit_run_id"] == refit["run_id"]
     assert summary["is_champion"] is True
+    assert summary["baseline_test_macro_f1"] == pytest.approx(
+        trained["baseline"]["metrics.test_f1_macro"].iloc[0]
+    )
     assert set(summary["models"]) == set(MODELS)
 
 

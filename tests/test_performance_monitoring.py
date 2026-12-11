@@ -167,3 +167,72 @@ def test_sandbox_can_be_reported_separately(db, tmp_path):
     df = performance.load_predictions(db, mode="sandbox")
     assert list(df["request_id"]) == ["sbx"]
     assert performance.summarize(df)["accuracy"] == 0.0
+
+
+# --- MLflow Model Registry tags (Issue #95) ---------------------------------
+
+
+class _FakeRegistry:
+    """Records set_model_version_tag calls; versions in `missing` do not exist."""
+
+    def __init__(self, missing=()):
+        self.tags, self.missing = {}, set(missing)
+
+    def set_model_version_tag(self, name, version, key, value):
+        from mlflow.exceptions import MlflowException
+
+        if (name, version) in self.missing:
+            raise MlflowException(f"{name} v{version} not found")
+        self.tags.setdefault((name, version), {})[key] = value
+
+
+def test_version_tags_cover_all_labelled_predictions_of_each_version(db):
+    df = performance.load_predictions(db)
+    tags = performance.version_tags(df, "live", updated_at="2026-01-12T00:00:00Z")
+
+    assert list(tags) == [(MODEL["name"], MODEL["version"])]
+    t = tags[(MODEL["name"], MODEL["version"])]
+    all_time = performance.summarize(df)
+    assert float(t["live_macro_f1"]) == pytest.approx(all_time["macro_f1"])
+    assert float(t["live_baseline_macro_f1"]) == pytest.approx(
+        all_time["baseline_macro_f1"]
+    )
+    assert float(t["live_macro_f1_vs_baseline"]) == pytest.approx(
+        all_time["macro_f1_vs_baseline"]
+    )
+    assert t["live_n_labelled"] == "6"  # "pending" has no label yet
+    assert t["live_labelled_from"] == (T0 - timedelta(hours=30)).isoformat()
+    assert t["live_labelled_until"] == T0.isoformat()
+    assert t["live_updated_at"].startswith("2026-01-12T00:00:00")
+
+
+def test_sandbox_tags_do_not_overwrite_live_tags(db):
+    df = performance.load_predictions(db, mode="sandbox")
+    t = performance.version_tags(df, "sandbox")[(MODEL["name"], MODEL["version"])]
+    assert set(t) and all(key.startswith("sandbox_") for key in t)
+    assert t["sandbox_n_labelled"] == "1"
+
+
+def test_log_to_mlflow_skips_versions_missing_from_the_registry():
+    tags = {("m", "1"): {"live_macro_f1": "0.4"}, ("m", "2"): {"live_macro_f1": "0.3"}}
+    registry = _FakeRegistry(missing={("m", "2")})
+
+    updated = performance.log_to_mlflow(tags, client=registry)
+
+    assert updated == [("m", "1")]
+    assert registry.tags == {("m", "1"): {"live_macro_f1": "0.4"}}
+
+
+def test_cli_logs_to_mlflow_only_when_asked(db, tmp_path, monkeypatch):
+    registry = _FakeRegistry()
+    real = performance.log_to_mlflow
+    monkeypatch.setattr(
+        performance, "log_to_mlflow", lambda tags: real(tags, client=registry)
+    )
+
+    performance.main(["--db", str(db), "--out", str(tmp_path / "a")])
+    assert registry.tags == {}
+
+    performance.main(["--db", str(db), "--out", str(tmp_path / "b"), "--log-to-mlflow"])
+    assert set(registry.tags) == {(MODEL["name"], MODEL["version"])}
+    assert "live_macro_f1" in registry.tags[(MODEL["name"], MODEL["version"])]

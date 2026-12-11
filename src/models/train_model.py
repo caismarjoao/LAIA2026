@@ -13,6 +13,10 @@ ganha o mais leve) é retreinado com os mesmos hiperparâmetros em todos os dado
 teste do run de seleção em tags da versão. Cada versão nova recebe o alias
 staging; passa a champion se superar o atual. A API carrega o champion.
 
+Cada treino regista também o baseline trivial "sempre on_time" (Issue #95), no
+mesmo teste e com as mesmas métricas: um run nested (stage=baseline) que entra na
+tabela de comparação como referência, mas nunca é escolhido nem registado.
+
 Uso: python -m src.models.train_model
   TRAIN_FRACTION=0.2  REFIT_FRACTION=1.0  TRAIN_MODELS=  (vazio = todos)
   SPLIT_DATE=2023-07-01  COMPARE_RANDOM_SPLIT=false  SELECTION_TOLERANCE=0.005
@@ -36,6 +40,7 @@ from sklearn.metrics import (
     classification_report,
     confusion_matrix,
 )
+from sklearn.dummy import DummyClassifier
 from sklearn.utils.multiclass import unique_labels
 
 from src.data.clean_data import (
@@ -109,6 +114,11 @@ SELECTION_METRIC = "test_f1_macro"
 # do ruído entre treinos repetidos; um ganho tão pequeno não justifica 11x o tamanho.
 SELECTION_TOLERANCE = float(os.environ.get("SELECTION_TOLERANCE", "0.005"))
 SELECTION_TIE_BREAKER = "model_size_mb"
+
+# Baseline trivial (Issue #95): prever sempre on_time (DELAY_CLASS 0, a classe
+# maioritária). Dá ~70% de accuracy mas macro-F1 ~0.29, a referência mínima.
+BASELINE_NAME = "baseline_always_on_time"
+BASELINE_CLASS = 0
 
 # Métricas do run de seleção copiadas para as tags da versão registada: o modelo
 # retreinado já viu o período de teste, por isso não tem métricas de teste próprias.
@@ -285,6 +295,39 @@ def train_and_log_model(
     }
 
 
+def evaluate_baseline(X_train, y_train, X_test, y_test, shared_params, lineage):
+    """Avalia o baseline "sempre on_time" no mesmo teste, num run nested stage=baseline.
+
+    Não é um candidato: fica fora do select_best e nunca é registado.
+    Devolve a sua linha da comparação (model, run_id e métricas de teste).
+    """
+    baseline = DummyClassifier(strategy="constant", constant=BASELINE_CLASS)
+    with mlflow.start_run(run_name=BASELINE_NAME, nested=True) as run:
+        mlflow.set_tags(
+            {"model_name": BASELINE_NAME, "stage": "baseline", **lineage["tags"]}
+        )
+        log_data_profile(y_train, y_test)
+        mlflow.log_params(
+            {
+                "model_name": BASELINE_NAME,
+                "model_type": "DummyClassifier",
+                "strategy": "constant",
+                "constant": BASELINE_CLASS,
+                **shared_params,
+            }
+        )
+        baseline.fit(X_train, y_train)
+        y_pred = baseline.predict(X_test)
+        metrics = log_evaluation(y_test, y_pred)
+        log_subgroup_metrics(X_test, y_test, y_pred, unique_labels(y_test, y_pred))
+
+    print(
+        f"   -> {BASELINE_NAME}: {SELECTION_METRIC}={metrics[SELECTION_METRIC]:.4f} | "
+        f"accuracy={metrics['test_accuracy']:.4f} (referência, não é candidato)"
+    )
+    return {"model": BASELINE_NAME, "run_id": run.info.run_id, **metrics}
+
+
 def refit_and_log_model(best_row, params, X_all, y_all, refit_params, lineage):
     """Retreina o modelo vencedor (mesmos hiperparâmetros) em todos os dados, num run
     nested com stage=refit. Não há métricas de teste: este modelo já viu o teste.
@@ -339,8 +382,11 @@ def refit_and_log_model(best_row, params, X_all, y_all, refit_params, lineage):
     }
 
 
-def version_tags(best_row, refit, refit_params, parent_run_id, lineage) -> dict:
+def version_tags(
+    best_row, refit, refit_params, parent_run_id, lineage, baseline_row
+) -> dict:
     """Tags da versão registada: de onde vem, com que código/dados e quão boa é."""
+    baseline_score = float(baseline_row[SELECTION_METRIC])
     return {
         "model_name": best_row["model"],
         "selection_run_id": best_row["run_id"],
@@ -357,6 +403,11 @@ def version_tags(best_row, refit, refit_params, parent_run_id, lineage) -> dict:
         ),
         "selection_metric": SELECTION_METRIC,
         **{metric: str(float(best_row[metric])) for metric in VERSION_METRIC_TAGS},
+        f"baseline_{SELECTION_METRIC}": str(baseline_score),
+        f"{SELECTION_METRIC}_vs_baseline": str(
+            float(best_row[SELECTION_METRIC]) - baseline_score
+        ),
+        "baseline_run_id": baseline_row["run_id"],
     }
 
 
@@ -521,23 +572,36 @@ def main():
             )
             for name in model_names
         ]
+        baseline_row = evaluate_baseline(
+            X_train, y_train, X_test, y_test, shared_params, lineage
+        )
         top_row = max(rows, key=lambda row: row[SELECTION_METRIC])
         best_row = select_best(rows)
         tie_break = best_row["run_id"] != top_row["run_id"]
 
         print("4. A registar a tabela de comparação no run pai...")
-        table = comparison_table(rows)
+        # O baseline entra na tabela como referência (selected=False)
+        table = comparison_table(rows + [baseline_row])
         table.insert(1, "selected", table["run_id"] == best_row["run_id"])
         mlflow.log_text(table.to_csv(index=False), "comparison/models.csv")
         mlflow.set_tags(
             {
                 "best_model": best_row["model"],
                 "best_run_id": best_row["run_id"],
+                "baseline_run_id": baseline_row["run_id"],
                 "top_metric_model": top_row["model"],
                 "selection_tie_break_applied": str(tie_break).lower(),
             }
         )
-        mlflow.log_metric(f"best_{SELECTION_METRIC}", best_row[SELECTION_METRIC])
+        mlflow.log_metrics(
+            {
+                f"best_{SELECTION_METRIC}": best_row[SELECTION_METRIC],
+                f"baseline_{SELECTION_METRIC}": baseline_row[SELECTION_METRIC],
+                f"best_{SELECTION_METRIC}_vs_baseline": (
+                    best_row[SELECTION_METRIC] - baseline_row[SELECTION_METRIC]
+                ),
+            }
+        )
 
         print(f"\n--- Comparação ({datas_split['split_strategy']}) ---")
         with pd.option_context("display.width", 200, "display.max_columns", None):
@@ -547,7 +611,8 @@ def main():
                 .to_string(index=False)
             )
         print(
-            f"\nMelhor modelo: {best_row['model']} ({SELECTION_METRIC}={best_row[SELECTION_METRIC]:.4f})"
+            f"\nMelhor modelo: {best_row['model']} ({SELECTION_METRIC}={best_row[SELECTION_METRIC]:.4f}; "
+            f"baseline sempre on_time {baseline_row[SELECTION_METRIC]:.4f})"
         )
         if tie_break:
             print(
@@ -581,7 +646,12 @@ def main():
             refit["model_uri"],
             MLFLOW_REGISTERED_MODEL,
             tags=version_tags(
-                best_row, refit, refit_params, parent_run.info.run_id, lineage
+                best_row,
+                refit,
+                refit_params,
+                parent_run.info.run_id,
+                lineage,
+                baseline_row,
             ),
         )
         set_staging(MLFLOW_REGISTERED_MODEL, model_version.version)
@@ -606,6 +676,7 @@ def main():
                     "best_model": best_row["model"],
                     "model_version": model_version.version,
                     "test_macro_f1": best_row[SELECTION_METRIC],
+                    "baseline_test_macro_f1": baseline_row[SELECTION_METRIC],
                     "is_champion": is_champion,
                     "models": {
                         r["model"]: {
