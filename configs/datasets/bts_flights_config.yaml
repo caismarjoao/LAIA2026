@@ -86,10 +86,11 @@ schema:
 
 # When the prediction is made: CRS_DEP_TIME - lead_minutes. Shared by every
 # feature that uses other flights' outcomes (and by the lookup service, #61).
-# 60 is a conservative default until #89 confirms when the leaderboard asks for
-# predictions; 0 (= at scheduled departure) is an optimistic upper bound.
+# 30 = half an hour before the scheduled departure (boarding time): the
+# leaderboard request does not define a "now" (#89), so the cut-off is chosen
+# between 60 (conservative) and 0 (at departure, an optimistic upper bound).
 prediction:
-  lead_minutes: 60
+  lead_minutes: 30
 
 # Issue #61: lookup store for inference (src/inference/lookup.py), built from these
 # year folders with the same cleaning and the feature parameters below.
