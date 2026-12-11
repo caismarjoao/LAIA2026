@@ -154,7 +154,7 @@ Sucesso! O teu pipeline está pronto para Produção.
 Cada treino (`python -m src.models.train_model`, também corrido pelo workflow **Train** em cada push para a `main`) faz:
 
 1. **Seleção:** treina os modelos de `configs/models.yaml` (ou só os de `TRAIN_MODELS`) numa amostra `TRAIN_FRACTION` do período de treino (< 2023-07-01) e avalia-os no teste (>= 2023-07-01). Ganha o melhor `test_f1_macro`; em empate técnico (diferença <= 0.005) ganha o mais leve.
-2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção.
+2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção. O retreino só corre se o quality gate promover o candidato; se o rejeitar, é saltado e regista-se o modelo de seleção (tag `refit=skipped_rejected`), para não gastar memória num modelo que não vai para produção.
 3. **Registo:** o modelo retreinado é registado como uma nova versão de `flight-delay-classifier`.
 
 Em cada treino é também avaliado, no mesmo teste, o **baseline "sempre `on_time`"** (run `baseline_always_on_time`, `stage=baseline`). Serve só de referência: aparece na `comparison/models.csv` com `selected=False`, mas nunca é escolhido nem registado. Prevê sempre a classe maioritária, por isso tem accuracy alta (~70%) mas macro-F1 baixo (~0.29); um modelo só acrescenta valor se o superar.
@@ -227,7 +227,7 @@ python -m src.models.promote_model <versao>
 | `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
 | `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
 
-> **Modo rápido:** o `.github/workflows/train.yml` corre o fluxo completo (os 3 modelos comparados com `TRAIN_FRACTION=0.5` e o vencedor retreinado com 100% dos dados). Para treinos curtos (só o HGB e retreino com 10%), descomenta o bloco `env` (`TRAIN_MODELS` e `REFIT_FRACTION`) do passo **Treino**.
+> **No workflow:** nos **merges** (push na `main`), o `.github/workflows/train.yml` corre em modo rápido: só o HGB, com `TRAIN_FRACTION=0.1` e `REFIT_FRACTION=0.1`, porque cada merge em `src/` volta a treinar. No **treino manual** (**Actions** → **Train** → **Run workflow**) e no retreino pedido por API (`repository_dispatch`), corre o fluxo completo: os 3 modelos com `TRAIN_FRACTION=0.5` e o vencedor retreinado com `REFIT_FRACTION=0.5`. Não uses `REFIT_FRACTION=1.0` na VM: com 13,3M voos o retreino morre sem memória (`exit 137`), porque a matriz pré-processada tem 4 GB em `float64` e o early stopping do HGB copia-a. Em qualquer dos casos, o retreino só corre se o quality gate promover o candidato.
 
 ## 6. Consultar o registo de pedidos e predições
 
