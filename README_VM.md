@@ -168,7 +168,18 @@ Em cada treino é também avaliado, no mesmo teste, o **baseline "sempre `on_tim
 | Alias | Aponta para | Quem o muda |
 |---|---|---|
 | `staging` | A última versão treinada, seja melhor ou não | O treino, sempre |
-| `champion` | A versão servida pela API (`MODEL_ALIAS`) | O treino, só se o `test_f1_macro` da nova versão for maior; ou à mão (rollback) |
+| `champion` | A versão servida pela API (`MODEL_ALIAS`): é o stage **Production** | O treino, só se a nova versão passar o quality gate (abaixo); ou à mão (rollback) |
+
+Usamos aliases em vez dos stages antigos do MLflow ("Staging"/"Production"), que o MLflow tornou obsoletos; `staging` e `champion` fazem o papel desses dois stages.
+
+**Quality gate (Staging → Production).** No fim de cada treino, o candidato e o champion atual são avaliados **nos mesmos voos** (o período de teste, 2023-07 a 2023-12). As versões registadas foram retreinadas com o teste incluído, por isso a comparação usa o **modelo de seleção** de cada versão (treinado só antes do teste, ligado pela tag `selection_run_id`). O candidato só passa a `champion` se:
+
+1. o macro-F1 subir pelo menos `PROMOTION_MIN_GAIN` (por omissão `0.002`; diferenças menores são ruído), **e**
+2. nenhuma companhia ou aeroporto de origem com pelo menos `PROMOTION_SUBGROUP_MIN_FLIGHTS` voos no teste (por omissão `1000`) perder mais de `PROMOTION_MAX_SUBGROUP_DROP` de macro-F1 (por omissão `0.02`).
+
+Se o champion não conseguir prever estes dados (por exemplo, foi treinado com outras features), o gate compara o `test_f1_macro` guardado e regista porquê (`promotion_method=stored_metric_fallback`). A primeira versão é promovida diretamente (`no_champion`).
+
+A decisão fica registada no run pai (`promotion/decision.json` com as regras, as métricas e os motivos; `promotion/subgroups.csv` com o macro-F1 de cada subgrupo para os dois modelos; tag `promotion_decision`) e em tags da versão candidata. Quando há promoção, a versão que deixa de ser champion fica **arquivada** (tags `archived=true`, `archived_at`, `replaced_by`) e continua disponível para rollback.
 
 **Tags de cada versão:**
 
@@ -178,6 +189,8 @@ Em cada treino é também avaliado, no mesmo teste, o **baseline "sempre `on_tim
 | `test_f1_macro`, `test_accuracy`, `test_balanced_accuracy`, `test_f1_weighted` | Métricas de teste do run de seleção |
 | `selection_metric` | Métrica usada para escolher e promover (`test_f1_macro`) |
 | `baseline_test_f1_macro`, `test_f1_macro_vs_baseline`, `baseline_run_id` | Macro-F1 do baseline "sempre `on_time`" no mesmo teste e ganho do modelo sobre ele |
+| `promotion_decision` (`promoted`/`rejected`/`manual`), `promotion_method`, `promotion_reason`, `promotion_vs_version`, `promotion_gain`, `promotion_decided_at` | Resultado do quality gate para esta versão e porquê |
+| `archived`, `archived_at`, `replaced_by` | Versão que deixou de ser champion e qual a substituiu |
 | `live_macro_f1`, `live_baseline_macro_f1`, `live_macro_f1_vs_baseline`, `live_accuracy`, `live_n_labelled`, `live_labelled_from`, `live_labelled_until`, `live_updated_at` | Desempenho real em produção (tráfego `live` com labels), escritas pelo `performance.py --log-to-mlflow` (secção 6); o `sandbox` usa o prefixo `sandbox_` |
 | `selection_run_id` | Run onde essas métricas foram medidas |
 | `refit_run_id` | Run que treinou o modelo registado |
@@ -187,7 +200,7 @@ Em cada treino é também avaliado, no mesmo teste, o **baseline "sempre `on_tim
 | `train_fraction`, `refit_fraction` | Amostras usadas na seleção e no retreino |
 | `refit_n_rows`, `refit_date_range` | Número de voos e intervalo de datas do retreino |
 
-**Rollback:** para voltar a servir uma versão anterior, passa-lhe o alias `champion` e reinicia a API:
+**Rollback:** para voltar a servir uma versão anterior, passa-lhe o alias `champion` (o champion atual fica arquivado e a versão escolhida é desarquivada) e reinicia a API:
 
 ```bash
 python -m src.models.promote_model <versao>

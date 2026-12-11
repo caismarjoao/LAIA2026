@@ -1,13 +1,16 @@
-"""Aliases do Model Registry (Issue #65).
+"""Aliases do Model Registry (Issues #65 e #70).
 
   staging  -> a ultima versao registada pelo treino (set_staging)
-  champion -> a versao servida pela API; so muda se a nova for melhor (promote_if_better)
+  champion -> a versao servida pela API (o stage "Production"); so muda se a nova
+              passar o quality gate (src/models/promotion.py). A versao que perde
+              o alias fica arquivada (tags archived, archived_at, replaced_by).
 
 Uso manual (ex.: rollback): python -m src.models.promote_model <versao>
 """
 
 import os
 import sys
+from datetime import datetime, timezone
 
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
@@ -35,6 +38,28 @@ def set_staging(name, version, client=None):
     client = client or MlflowClient()
     client.set_registered_model_alias(name=name, alias=STAGING_ALIAS, version=version)
     print(f"Alias {STAGING_ALIAS}: {name} versao {version}")
+
+
+def get_champion(name, client=None):
+    """Versao com o alias champion, ou None se ainda nao houver."""
+    client = client or MlflowClient()
+    try:
+        return client.get_model_version_by_alias(name, CHAMPION_ALIAS)
+    except MlflowException:
+        return None
+
+
+def archive(name, version, replaced_by, client=None):
+    """Marca uma versao que deixou de ser champion como arquivada (fica para rollback)."""
+    client = client or MlflowClient()
+    tags = {
+        "archived": "true",
+        "archived_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "replaced_by": str(replaced_by),
+    }
+    for key, value in tags.items():
+        client.set_model_version_tag(name, version, key, value)
+    print(f"Arquivada: {name} versao {version} (substituida pela {replaced_by})")
 
 
 def champion_score(name, metric, client=None):
@@ -71,7 +96,19 @@ def promote_if_better(name, version, score, metric, client=None):
 def main():
     if len(sys.argv) != 2 or not sys.argv[1].isdigit():
         raise SystemExit("Uso: python -m src.models.promote_model <versao>")
-    promote(model_name(), sys.argv[1])
+    promote_manually(model_name(), sys.argv[1])
+
+
+def promote_manually(name, version, client=None):
+    """Promocao manual (ex.: rollback): arquiva o champion anterior e
+    desarquiva a versao escolhida, se estava arquivada."""
+    client = client or MlflowClient()
+    previous = get_champion(name, client)
+    promote(name, version, client)
+    client.set_model_version_tag(name, version, "archived", "false")
+    client.set_model_version_tag(name, version, "promotion_decision", "manual")
+    if previous is not None and str(previous.version) != str(version):
+        archive(name, previous.version, version, client)
 
 
 if __name__ == "__main__":

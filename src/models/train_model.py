@@ -13,6 +13,12 @@ ganha o mais leve) é retreinado com os mesmos hiperparâmetros em todos os dado
 teste do run de seleção em tags da versão. Cada versão nova recebe o alias
 staging; passa a champion se superar o atual. A API carrega o champion.
 
+A promoção a champion (o stage "Production") passa por um quality gate (Issue #70,
+src/models/promotion.py): o candidato e o champion atual são avaliados no mesmo
+teste e o candidato só é promovido se ganhar macro-F1 suficiente sem degradar
+nenhum subgrupo importante. A decisão e os motivos ficam em promotion/ no run pai
+e em tags da versão; o champion substituído fica arquivado.
+
 Cada treino regista também o baseline trivial "sempre on_time" (Issue #95), no
 mesmo teste e com as mesmas métricas: um run nested (stage=baseline) que entra na
 tabela de comparação como referência, mas nunca é escolhido nem registado.
@@ -26,6 +32,7 @@ import json
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
@@ -33,6 +40,7 @@ import mlflow
 import pandas as pd
 import pyarrow.parquet as pq
 from dotenv import load_dotenv
+from mlflow import MlflowClient
 from mlflow.models import infer_signature
 from sklearn.metrics import (
     accuracy_score,
@@ -55,7 +63,15 @@ from src.models.model_factory import (
     get_model_params,
     load_models_config,
 )
-from src.models.promote_model import model_name, promote_if_better, set_staging
+from src.models.promote_model import (
+    archive,
+    champion_score,
+    get_champion,
+    model_name,
+    promote,
+    set_staging,
+)
+from src.models.promotion import evaluate_champion
 from src.models.split import (
     DEFAULT_SPLIT_DATE,
     random_split_comparison,
@@ -292,6 +308,8 @@ def train_and_log_model(
         "train_time_seconds": train_time,
         "model_size_mb": size_mb,
         **metrics,
+        # Predições no teste, para o quality gate (#70); retiradas antes da tabela
+        "y_pred": y_pred,
     }
 
 
@@ -437,6 +455,97 @@ def select_best(rows: list[dict], tolerance: float | None = None) -> dict:
     )
 
 
+def run_promotion_gate(model_version, best_row, candidate_pred, X_test, y_test):
+    """Quality gate Staging -> champion (Issue #70). Devolve a decisão (dict).
+
+    Compara o modelo de seleção do candidato com o do champion atual no mesmo
+    teste (src/models/promotion.py). Se o champion não conseguir prever estes
+    dados (ex.: treinado com outras features), compara o test_f1_macro guardado
+    e regista porquê. Promove, arquiva o champion anterior e regista a decisão
+    em promotion/ no run pai e em tags da versão candidata.
+    """
+    client = MlflowClient()
+    name = MLFLOW_REGISTERED_MODEL
+    version = str(model_version.version)
+    champion = get_champion(name, client)
+    labels = unique_labels(y_test, candidate_pred)
+    subgroups = None
+
+    if champion is None:
+        decision = {
+            "promote": True,
+            "method": "no_champion",
+            "reasons": [
+                "no current champion: the first registered version is promoted"
+            ],
+        }
+    else:
+        try:
+            decision, subgroups = evaluate_champion(
+                champion, X_test, y_test, candidate_pred, labels, client
+            )
+        except Exception as e:  # o champion não consegue prever estes dados
+            stored = champion_score(name, SELECTION_METRIC, client)
+            candidate = float(best_row[SELECTION_METRIC])
+            decision = {
+                "promote": stored is None or candidate > stored,
+                "method": "stored_metric_fallback",
+                "candidate_f1_macro": candidate,
+                "champion_f1_macro": stored,
+                "reasons": [
+                    "champion could not be evaluated on the holdout "
+                    f"({type(e).__name__}: {str(e)[:300]})",
+                    f"compared stored {SELECTION_METRIC}: {candidate:.4f} vs {stored}",
+                ],
+            }
+        decision["champion_version"] = str(champion.version)
+
+    decision["candidate_version"] = version
+    decision["decided_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    status = "promoted" if decision["promote"] else "rejected"
+
+    if decision["promote"]:
+        promote(name, version, client)
+        if champion is not None:
+            archive(name, champion.version, version, client)
+
+    mlflow.log_dict(decision, "promotion/decision.json")
+    if subgroups is not None:
+        mlflow.log_text(subgroups.to_csv(index=False), "promotion/subgroups.csv")
+    mlflow.set_tags(
+        {"promotion_decision": status, "promotion_method": decision["method"]}
+    )
+    gate_metrics = {
+        f"promotion_{key}": decision[key]
+        for key in ("candidate_f1_macro", "champion_f1_macro", "gain")
+        if isinstance(decision.get(key), float)
+    }
+    if decision.get("worst_subgroup"):
+        gate_metrics["promotion_worst_subgroup_drop"] = decision["worst_subgroup"][
+            "drop"
+        ]
+    if gate_metrics:
+        mlflow.log_metrics(gate_metrics)
+
+    version_tags = {
+        "promotion_decision": status,
+        "promotion_method": decision["method"],
+        "promotion_reason": " | ".join(decision["reasons"])[:4900],
+        "promotion_decided_at": decision["decided_at"],
+    }
+    if champion is not None:
+        version_tags["promotion_vs_version"] = str(champion.version)
+    if "gain" in decision:
+        version_tags["promotion_gain"] = str(decision["gain"])
+    for key, value in version_tags.items():
+        client.set_model_version_tag(name, version, key, value)
+
+    print(f"   -> {status.upper()} ({decision['method']})")
+    for reason in decision["reasons"]:
+        print(f"      - {reason}")
+    return decision
+
+
 def comparison_table(rows: list[dict]) -> pd.DataFrame:
     table = pd.DataFrame(rows).sort_values(SELECTION_METRIC, ascending=False)
     first = [c for c in COMPARISON_COLUMNS if c in table.columns]
@@ -572,6 +681,7 @@ def main():
             )
             for name in model_names
         ]
+        predictions = {row["run_id"]: row.pop("y_pred") for row in rows}
         baseline_row = evaluate_baseline(
             X_train, y_train, X_test, y_test, shared_params, lineage
         )
@@ -656,13 +766,15 @@ def main():
         )
         set_staging(MLFLOW_REGISTERED_MODEL, model_version.version)
 
-        print(f"7. A comparar com o champion atual ({SELECTION_METRIC})...")
-        is_champion = promote_if_better(
-            MLFLOW_REGISTERED_MODEL,
-            model_version.version,
-            best_row[SELECTION_METRIC],
-            SELECTION_METRIC,
+        print("7. Quality gate: candidato vs champion atual no mesmo teste...")
+        decision = run_promotion_gate(
+            model_version,
+            best_row,
+            predictions[best_row["run_id"]],
+            X_test,
+            y_test,
         )
+        is_champion = decision["promote"]
 
         metrics_path = project_root / "outputs" / "metrics.json"
         print(f"8. A guardar as métricas em: {metrics_path}")
@@ -678,6 +790,8 @@ def main():
                     "test_macro_f1": best_row[SELECTION_METRIC],
                     "baseline_test_macro_f1": baseline_row[SELECTION_METRIC],
                     "is_champion": is_champion,
+                    "promotion_method": decision["method"],
+                    "promotion_reasons": decision["reasons"],
                     "models": {
                         r["model"]: {
                             "run_id": r["run_id"],
