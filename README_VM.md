@@ -214,6 +214,36 @@ import pandas as pd
 df = pd.read_sql("SELECT * FROM predictions", sqlite3.connect("predictions_export.db"))
 ```
 
+## 7. Drift das features de entrada
+
+O job `src/monitoring/drift_job.py` compara os pedidos `live` registados (por defeito, as últimas 24 h) com a distribuição do treino em `src/monitoring/drift_reference.json`. O tráfego `sandbox` fica de fora. Limiares: PSI > 0,1 `warn` e > 0,25 `alert`; categorias nunca vistas > 5% `warn` e > 15% `alert`; janelas com menos de 500 voos não são avaliadas (`insufficient_data`).
+
+Uma execução (escreve `drift_report.json`, `drift_history.csv` e `drift.prom` em `--out`):
+
+```bash
+docker exec flight-delay-inference python -m src.monitoring.drift_job run \
+  --db /app/logs/predictions.db --out /app/logs/drift
+```
+
+Para o Prometheus, `serve` repete o cálculo a cada `--interval` segundos e expõe as métricas `flight_delay_drift_*` em `:9108/metrics`:
+
+```bash
+docker exec -d flight-delay-inference python -m src.monitoring.drift_job serve \
+  --db /app/logs/predictions.db --out /app/logs/drift --interval 3600
+```
+
+Configuração de scrape (a juntar à do Prometheus do #60) e alertas em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml):
+
+```yaml
+scrape_configs:
+  - job_name: flight-delay-drift
+    scrape_interval: 5m
+    static_configs:
+      - targets: ["127.0.0.1:9108"]
+```
+
+O `docker exec -d` não sobrevive a um redeploy do contentor: depois de cada deploy, volta a lançar o comando. O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
+
 ## Problemas comuns
 
 | O que acontece | Causa provável | O que fazer |

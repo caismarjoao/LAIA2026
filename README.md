@@ -44,7 +44,9 @@ flight-delay-prediction/
 │   │   └── schemas.py                 # Definição dos formatos de entrada e saída da API
 │   │
 │   ├── monitoring/
-│   │   └── drift.py                   # Drift das features de entrada (PSI/KS/qui-quadrado, categorias novas)
+│   │   ├── drift.py                   # Drift das features de entrada (PSI/KS/qui-quadrado, categorias novas)
+│   │   ├── drift_job.py               # Job de drift sobre o registo de pedidos `live` (relatório, histórico, métricas Prometheus)
+│   │   └── drift_reference.json       # Distribuições do treino usadas como referência (gerado por `drift reference`)
 │   │
 │   └── utils/
 │       ├── config.py                  # Gestão de configurações globais do projeto
