@@ -151,7 +151,7 @@ Os testes gerais falham com o código anterior nas três redes e passam com a co
 
 Impacto nos dados de 2022–2023:
 
-- mudam as features de **12 779 voos (0,10 %)**, todos em HNL, GUM e nas ligações seguintes dos mesmos aviões;
+- mudam as features de **12 844 voos (0,10 %)**: 12 789 em HNL, GUM e nas ligações seguintes dos mesmos aviões, e 55 partidas de DEN que deixam de contar uma chegada CYS→DEN com horário inconsistente;
 - na maior parte o código antigo **perdia** informação: 1 763 voos passam a ter voo anterior (estado 0 → 1);
 - o leak não chegou a acontecer nestes dados, porque os horários da United não põem partidas de GUM na janela e o limite de 24 h descartava esses voos;
 - teria acontecido com outros horários, ou no lookup sobre 2024–2026.
