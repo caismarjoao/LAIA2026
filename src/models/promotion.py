@@ -168,7 +168,11 @@ def evaluate_champion(champion, X, y, candidate_pred, labels, client=None):
     """
     uri = selection_model_uri(champion, client)
     model = mlflow.sklearn.load_model(uri)
-    champion_pred = model.predict(X)
+    # The champion may use fewer features than the candidate (e.g. trained before
+    # the features from other flights): it gets the columns it was trained on.
+    # A column it needs and X lacks raises KeyError (stored-metric fallback).
+    columns = list(getattr(model, "feature_names_in_", X.columns))
+    champion_pred = model.predict(X[columns])
     summary, subgroups = compare_on_holdout(X, y, candidate_pred, champion_pred, labels)
     decision = decide(summary, subgroups)
     decision["champion_model_uri"] = uri

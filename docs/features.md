@@ -221,4 +221,4 @@ Com o código do #61 eram 91 voos diferentes (e todos os voos sem dados ficavam 
 | Linha de data (#68): um voo para GUM/SPN pode ter data local de dois dias antes; um voo de GUM/SPN, a data do dia seguinte | 1 + 7 (partidas de GUM e de HNL) | lê também esses dias, só para voos de/para GUM e SPN |
 | Janelas sem dados preenchidas com as médias de 2022–23 em vez da mediana do pipeline | todos os voos sem dados | a API passa `NaN` e o pipeline imputa como no treino |
 
-O modelo de produção só passa a usar estas features quando for treinado com elas e promovido (`build_pipeline` com as colunas extra, hoje só no `compare_features.py`).
+O `train_model` treina com estas features por omissão (`TRAIN_FEATURE_GROUPS`, os três grupos): `build_pipeline` recebe as 12 numéricas e `PREV_LEG_STATUS` como categórica, com os mesmos tipos que a API lhes dá (`FEATURE_DTYPES` do lookup). O modelo de produção passa a usá-las quando uma versão treinada com elas for promovida; no quality gate, o champion anterior recebe só as colunas com que foi treinado, por isso a comparação é feita nos mesmos voos.

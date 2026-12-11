@@ -10,6 +10,9 @@ import pandas as pd
 import pytest
 from mlflow import MlflowClient
 
+from src.data.previous_leg_features import PREVIOUS_LEG_STATUS
+from src.inference.contract import assert_model_contract
+from src.inference.lookup import FEATURE_DTYPES, LOOKUP_FEATURES
 from src.models import promote_model, train_model
 from src.models.model_factory import get_model_params, load_models_config
 
@@ -25,7 +28,22 @@ def trained(tmp_path_factory):
         yield _run_training(tmp_path, monkeypatch)
 
 
-def _run_training(tmp_path, monkeypatch):
+def _other_flight_columns(rng, n) -> dict:
+    """As 13 features de outros voos (#54, #55), com os tipos do Parquet processado."""
+    columns = {}
+    for name, dtype in FEATURE_DTYPES.items():
+        if name == PREVIOUS_LEG_STATUS:
+            columns[name] = rng.choice([0, 1, 2], n).astype(dtype)
+        elif dtype.startswith("int"):
+            columns[name] = rng.integers(0, 20, n).astype(dtype)
+        else:
+            values = rng.normal(10, 20, n)
+            values[rng.random(n) < 0.2] = np.nan  # janelas sem dados
+            columns[name] = values
+    return columns
+
+
+def _run_training(tmp_path, monkeypatch, feature_groups=None):
     rng = np.random.default_rng(0)
     n = 2000
     dates = pd.Timestamp("2022-01-01") + pd.to_timedelta(rng.integers(0, 730, n), "D")
@@ -40,6 +58,7 @@ def _run_training(tmp_path, monkeypatch):
             "DEST_AIRPORT_ID": rng.choice([10135, 10397, 11292], n),
             "OP_CARRIER_FL_NUM": rng.integers(1, 200, n),
             "DELAY_CLASS": rng.choice([0, 1, 2], n, p=[0.7, 0.2, 0.1]),
+            **_other_flight_columns(rng, n),
         }
     )
     (tmp_path / "data" / "processed").mkdir(parents=True)
@@ -52,11 +71,13 @@ def _run_training(tmp_path, monkeypatch):
     monkeypatch.setattr(train_model, "REFIT_FRACTION", 1.0)
     monkeypatch.setattr(train_model, "TRAIN_MODELS", [])
     monkeypatch.setattr(train_model, "COMPARE_RANDOM_SPLIT", False)
+    if feature_groups is not None:
+        monkeypatch.setattr(train_model, "TRAIN_FEATURE_GROUPS", feature_groups)
 
     train_model.main()
 
     mlflow.set_tracking_uri(uri)
-    runs = mlflow.search_runs(experiment_names=[train_model.MLFLOW_EXPERIMENT])
+    runs = mlflow.search_runs(experiment_names=[train_model.experiment_name()])
     is_child = runs["tags.mlflow.parentRunId"].notna()
     return {
         "dir": tmp_path,
@@ -79,7 +100,7 @@ def test_one_parent_and_one_nested_run_per_model(trained):
     assert len(trained["baseline"]) == 1
     assert len(parent) + len(children) + len(trained["refit"]) + len(
         trained["baseline"]
-    ) == len(mlflow.search_runs(experiment_names=[train_model.MLFLOW_EXPERIMENT]))
+    ) == len(mlflow.search_runs(experiment_names=[train_model.experiment_name()]))
 
 
 def test_every_model_uses_the_same_split_and_seed(trained):
@@ -185,7 +206,9 @@ def test_every_model_logs_full_evaluation_artifacts(trained):
         assert by_carrier["n_flights"].sum() == int(child["params.n_val"])
 
         spec = mlflow.artifacts.load_dict(f"runs:/{run_id}/features/feature_spec.json")
-        assert spec["input_features"] == train_model.input_features
+        assert spec["input_features"] == (
+            train_model.model_features(train_model.TRAIN_FEATURE_GROUPS)["columns"]
+        )
         assert spec["n_preprocessed_features"] == len(spec["preprocessed_features"])
 
         for split in ("train", "test"):
@@ -483,7 +506,7 @@ def gated(tmp_path_factory):
             for v in client.search_model_versions(f"name = '{name}'")
         }
         runs = mlflow.search_runs(
-            experiment_names=[train_model.MLFLOW_EXPERIMENT],
+            experiment_names=[train_model.experiment_name()],
             filter_string="tags.promotion_decision != ''",
             order_by=["attributes.start_time ASC"],
         )
@@ -664,3 +687,113 @@ def test_training_writes_markdown_summary_for_the_workflow(trained):
     assert "### Quality gate: PROMOVIDO a champion" in summary  # 1.ª versão
     # O workflow só lança o deploy se o metrics.json for deste commit
     assert metrics["git_commit"] == trained["refit"]["tags.git_commit"].iloc[0]
+
+
+# --- Features de outros voos (#54, #55, lookup da API #67) --------------------
+
+
+def test_registered_model_uses_the_lookup_features_and_passes_the_api_contract(
+    trained,
+):
+    """O modelo registado recebe as 13 features e a API sabe calculá-las (lookup)."""
+    mlflow.set_tracking_uri(f"sqlite:///{(trained['dir'] / 'mlflow.db').as_posix()}")
+    name = train_model.MLFLOW_REGISTERED_MODEL
+    model = mlflow.sklearn.load_model(f"models:/{name}@champion")
+    columns = list(model.feature_names_in_)
+    assert set(LOOKUP_FEATURES) <= set(columns)
+    assert len(columns) == len(train_model.input_features) + len(LOOKUP_FEATURES)
+    # Arranque da API (#67): contrato do pedido + features do lookup
+    assert sorted(assert_model_contract(model)) == sorted(LOOKUP_FEATURES)
+
+    selection = trained["children"].iloc[0]
+    spec = mlflow.artifacts.load_dict(
+        f"runs:/{selection['run_id']}/features/feature_spec.json"
+    )
+    assert spec["input_features"] == columns
+    assert PREVIOUS_LEG_STATUS in spec["low_card_categorical"]
+    assert spec["other_flight_groups"] == list(train_model.OTHER_FLIGHT_GROUPS)
+
+
+def test_unknown_feature_group_is_rejected():
+    with pytest.raises(ValueError, match="TRAIN_FEATURE_GROUPS"):
+        train_model.model_features(["previous_leg", "weather"])
+
+
+def test_no_feature_groups_is_the_request_contract():
+    features = train_model.model_features([])
+    assert features["columns"] == train_model.input_features
+
+
+@pytest.fixture(scope="module")
+def lookup_vs_old_champion(tmp_path_factory):
+    """v1 só com as features do pedido (o champion atual); v2 com as 13 do lookup."""
+    tmp_path = tmp_path_factory.mktemp("lookup_vs_old_champion")
+    from src.models import promotion
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # O fixture gated substitui o evaluate_champion até ao fim do módulo
+        monkeypatch.setattr(
+            train_model, "evaluate_champion", promotion.evaluate_champion
+        )
+        monkeypatch.setattr(train_model, "TRAIN_MODELS", ["hist_gradient_boosting"])
+        _run_training(tmp_path, monkeypatch, feature_groups=[])  # v1
+        monkeypatch.setattr(
+            train_model, "TRAIN_FEATURE_GROUPS", list(train_model.OTHER_FLIGHT_GROUPS)
+        )
+        train_model.main()  # v2
+        client = MlflowClient()
+        name = train_model.MLFLOW_REGISTERED_MODEL
+        yield client.get_model_version(name, "2")
+
+
+def test_gate_compares_with_an_older_champion_on_the_same_holdout(
+    lookup_vs_old_champion,
+):
+    """O champion de 8 features recebe só as suas colunas: comparação real, sem fallback."""
+    v2 = lookup_vs_old_champion
+    assert v2.tags["promotion_method"] == "same_holdout", v2.tags["promotion_reason"]
+    assert v2.tags["promotion_vs_version"] == "1"
+
+
+def test_lookup_features_go_to_their_own_experiment(lookup_vs_old_champion):
+    """Modelos com e sem as features de outros voos ficam em experiments separados."""
+    client = MlflowClient()
+    by_version = {
+        v: client.get_run(
+            client.get_model_version(train_model.MLFLOW_REGISTERED_MODEL, v).tags[
+                "parent_run_id"
+            ]
+        )
+        for v in ("1", "2")
+    }
+    experiments = {
+        v: client.get_experiment(run.info.experiment_id).name
+        for v, run in by_version.items()
+    }
+    assert experiments == {
+        "1": train_model.REQUEST_ONLY_EXPERIMENT,
+        "2": train_model.LOOKUP_EXPERIMENT,
+    }
+    assert by_version["1"].data.tags["feature_set"] == "request"
+    assert by_version["2"].data.tags["feature_set"] == (
+        "request+previous_leg+origin_delays+origin_departures"
+    )
+
+
+def test_every_run_has_the_fixed_color_of_its_model(trained):
+    """A cor no MLflow UI (tag mlflow.runColor) é a mesma em todos os treinos."""
+    tag = f"tags.{train_model.RUN_COLOR_TAG}"
+    for runs in (trained["children"], trained["refit"], trained["baseline"]):
+        for _, run in runs.iterrows():
+            assert run[tag] == train_model.RUN_COLORS[run["tags.model_name"]]
+    assert (trained["parent"][tag] == train_model.PARENT_RUN_COLOR).all()
+
+
+def test_experiment_name_follows_the_feature_set(monkeypatch):
+    monkeypatch.setattr(train_model, "MLFLOW_EXPERIMENT", None)
+    assert train_model.experiment_name([]) == "flight_delay_training"
+    assert train_model.experiment_name(["previous_leg"]) == (
+        "flight_delay_training_lookup"
+    )
+    monkeypatch.setattr(train_model, "MLFLOW_EXPERIMENT", "outro")
+    assert train_model.experiment_name(["previous_leg"]) == "outro"

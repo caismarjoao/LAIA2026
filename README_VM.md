@@ -146,14 +146,14 @@ Sucesso! O teu pipeline está pronto para Produção.
 3. Quando for pedido o login, usa:
    - **Username:** `admin` (tudo em minúsculas)
    - **Password:** `<password>`
-4. Em **Experiments**, abre `flight_delay_training`. Cada treino aparece como um run `multi_model_temporal_split`; expande-o (**+** à esquerda do nome) para ver um run por modelo (`stage=selection`) e o run `refit_<modelo>` (`stage=refit`). Abre `comparison/models.csv` no run pai para a tabela de comparação.
+4. Em **Experiments**, abre `flight_delay_training_lookup` (modelos com as features de outros voos; os antigos, só com as features do pedido, estão em `flight_delay_training`). Cada treino aparece como um run `multi_model_temporal_split`; expande-o (**+** à esquerda do nome) para ver um run por modelo (`stage=selection`) e o run `refit_<modelo>` (`stage=refit`). Abre `comparison/models.csv` no run pai para a tabela de comparação. Cada modelo tem sempre a mesma cor (tag `mlflow.runColor`): HGB azul, Random Forest verde, Regressão Logística laranja, baseline cinzento e run pai roxo; o refit tem a cor do seu modelo.
 5. Em **Models**, abre `flight-delay-classifier` para ver as versões registadas do modelo (ver secção 5.1).
 
 ### 5.1. Model Registry: versões, aliases e tags
 
 Cada treino (`python -m src.models.train_model`, também corrido pelo workflow **Train** em cada push para a `main`) faz:
 
-1. **Seleção:** treina os modelos de `configs/models.yaml` (ou só os de `TRAIN_MODELS`) numa amostra `TRAIN_FRACTION` do período de treino (< 2023-07-01) e avalia-os no teste (>= 2023-07-01). Ganha o melhor `test_f1_macro`; em empate técnico (diferença <= 0.005) ganha o mais leve.
+1. **Seleção:** treina os modelos de `configs/models.yaml` (ou só os de `TRAIN_MODELS`), com as features do pedido e as 13 features de outros voos (#54, #55; `TRAIN_FEATURE_GROUPS`), numa amostra `TRAIN_FRACTION` do período de treino (< 2023-07-01) e avalia-os no teste (>= 2023-07-01). Ganha o melhor `test_f1_macro`; em empate técnico (diferença <= 0.005) ganha o mais leve.
 2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção. O retreino só corre se o quality gate promover o candidato; se o rejeitar, é saltado e regista-se o modelo de seleção (tag `refit=skipped_rejected`), para não gastar memória num modelo que não vai para produção.
 3. **Registo:** o modelo retreinado é registado como uma nova versão de `flight-delay-classifier`.
 
@@ -226,6 +226,7 @@ python -m src.models.promote_model <versao>
 | `TRAIN_FRACTION` | `0.2` | Amostra do período de treino usada na seleção |
 | `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
 | `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
+| `TRAIN_FEATURE_GROUPS` | vazio (= todos) | Grupos de features de outros voos usados pelo modelo (`previous_leg`, `origin_delays`, `origin_departures`), separados por vírgulas; `none` = só as features do pedido. A API calcula-as com o lookup store (secção 9) |
 
 > **No workflow:** nos **merges** (push na `main`), o `.github/workflows/train.yml` corre em modo rápido: só o HGB, com `TRAIN_FRACTION=0.1` e `REFIT_FRACTION=0.1`, porque cada merge em `src/` volta a treinar. No **treino manual** (**Actions** → **Train** → **Run workflow**) e no retreino pedido por API (`repository_dispatch`), corre o fluxo completo: os 3 modelos com `TRAIN_FRACTION=0.5` e o vencedor retreinado com `REFIT_FRACTION=0.5`. Não uses `REFIT_FRACTION=1.0` na VM: com 13,3M voos o retreino morre sem memória (`exit 137`), porque a matriz pré-processada tem 4 GB em `float64` e o early stopping do HGB copia-a. Em qualquer dos casos, o retreino só corre se o quality gate promover o candidato.
 
