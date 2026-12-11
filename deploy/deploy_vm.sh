@@ -160,6 +160,17 @@ deploy_monitoring() {
     wait_for_url grafana http://127.0.0.1:3000/api/health || true
 }
 
+# Each deploy pulls a new inference image; without this the old ones fill the
+# VM disk. Images used by running containers (API, Prometheus, Grafana) are
+# kept, and older inference images stay in GHCR for a rollback. Runs only after
+# a successful deploy and never fails it.
+cleanup_images() {
+    echo "Removing unused Docker images..."
+    docker image prune -af || echo "WARNING: could not prune Docker images"
+    docker builder prune -af || echo "WARNING: could not prune Docker build cache"
+    df -h / || true
+}
+
 echo "Checking inference health..."
 
 for attempt in $(seq 1 90); do
@@ -189,6 +200,7 @@ for attempt in $(seq 1 90); do
             echo "Image: $IMAGE_REF"
 
             deploy_monitoring || echo "WARNING: monitoring deployment failed"
+            cleanup_images
             exit 0
         fi
     fi

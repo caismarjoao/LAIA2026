@@ -17,6 +17,14 @@ jobs:
       - name: Checkout do código
         uses: actions/checkout@v5
 
+      # Se um job anterior morreu antes de limpar (ex.: disco cheio), liberta
+      # espaço antes do build, que precisa de vários GB.
+      - name: Libertar espaço antes do build
+        run: |
+          df -h /
+          docker image prune -af || true
+          docker builder prune -af || true
+
       - name: Build da imagem de treino
         run: docker build -f docker/Dockerfile.training -t flight-train:${{ github.sha }} .
 
@@ -56,8 +64,13 @@ jobs:
           path: outputs/
           if-no-files-found: warn
     
-      - name: Limpar imagem
+      # O runner da VM corre um job de cada vez, por isso nenhum build ou deploy
+      # está a meio quando isto corre. Imagens em uso (API, Prometheus, Grafana)
+      # nunca são apagadas; as de inferência antigas continuam no GHCR.
+      - name: Limpar imagens e cache do Docker
         if: always()
         run: |
           docker rmi flight-train:${{ github.sha }} || true
-          docker image prune -f
+          docker image prune -af || true
+          docker builder prune -af || true
+          df -h /
