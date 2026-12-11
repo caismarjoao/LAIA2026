@@ -90,6 +90,9 @@ target_enc_transformer = Pipeline(
                 target_type="auto",
                 smooth="auto",
                 cv=5,
+                # Os folds internos são baralhados: sem seed, cada treino dava
+                # encodings (e modelos) diferentes com os mesmos dados.
+                random_state=42,
             ),
         ),
     ]

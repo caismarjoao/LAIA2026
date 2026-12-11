@@ -446,3 +446,186 @@ def test_select_best_technical_tie_prefers_lighter_model():
 def test_select_best_zero_tolerance_is_pure_metric():
     rows = [_row("rf", 0.390, 178), _row("hgb", 0.385, 16)]
     assert train_model.select_best(rows, tolerance=0.0)["run_id"] == "rf"
+
+
+# --- Quality gate Staging -> champion (Issue #70) ----------------------------
+
+
+@pytest.fixture(scope="module")
+def gated(tmp_path_factory):
+    """Quatro treinos no mesmo MLflow, para exercitar o gate:
+
+    v1: primeiro treino, sem champion -> promovido
+    v2: mesmo modelo, ganho 0 < 0.002 -> rejeitado (v1 continua champion)
+    v3: regras relaxadas -> promovido, v1 arquivado
+    v4: o champion não consegue prever o teste -> fallback para a métrica guardada
+    """
+    from src.models import promotion
+
+    tmp_path = tmp_path_factory.mktemp("promotion_gate")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _run_training(tmp_path, monkeypatch)
+        train_model.main()  # v2
+        monkeypatch.setattr(promotion, "MIN_GAIN", -1.0)
+        monkeypatch.setattr(promotion, "MAX_SUBGROUP_DROP", 1.0)
+        train_model.main()  # v3
+
+        def cannot_predict(*args, **kwargs):
+            raise KeyError("CRS_DEP_TIME")
+
+        monkeypatch.setattr(train_model, "evaluate_champion", cannot_predict)
+        train_model.main()  # v4
+
+        client = MlflowClient()
+        name = train_model.MLFLOW_REGISTERED_MODEL
+        versions = {
+            str(v.version): client.get_model_version(name, v.version)
+            for v in client.search_model_versions(f"name = '{name}'")
+        }
+        runs = mlflow.search_runs(
+            experiment_names=[train_model.MLFLOW_EXPERIMENT],
+            filter_string="tags.promotion_decision != ''",
+            order_by=["attributes.start_time ASC"],
+        )
+        yield {
+            "client": client,
+            "name": name,
+            "versions": versions,
+            "parents": runs.reset_index(drop=True),
+        }
+
+
+def test_gate_first_version_is_promoted_without_comparison(gated):
+    v1 = gated["versions"]["1"]
+    assert v1.tags["promotion_decision"] == "promoted"
+    assert v1.tags["promotion_method"] == "no_champion"
+
+
+def test_gate_rejects_candidate_without_enough_gain_on_same_holdout(gated):
+    v2 = gated["versions"]["2"]
+    assert v2.tags["promotion_decision"] == "rejected"
+    assert v2.tags["promotion_method"] == "same_holdout"
+    assert v2.tags["promotion_vs_version"] == "1"
+    # Mesmo modelo nos mesmos dados: ganho exatamente 0
+    assert float(v2.tags["promotion_gain"]) == pytest.approx(0.0)
+    assert "required +0.0020" in v2.tags["promotion_reason"]
+
+    parent = gated["parents"].iloc[1]
+    decision = mlflow.artifacts.load_dict(
+        f"runs:/{parent['run_id']}/promotion/decision.json"
+    )
+    assert decision["promote"] is False
+    assert decision["candidate_f1_macro"] == pytest.approx(
+        decision["champion_f1_macro"]
+    )
+    assert decision["n_holdout"] == int(parent["params.n_val"])
+    subgroups = pd.read_csv(
+        io.StringIO(
+            mlflow.artifacts.load_text(
+                f"runs:/{parent['run_id']}/promotion/subgroups.csv"
+            )
+        )
+    )
+    assert set(subgroups["subgroup"]) == {"carrier", "origin"}
+    assert (subgroups["drop"].abs() < 1e-12).all()
+
+
+def test_gate_promotes_and_archives_previous_champion(gated):
+    client, name, versions = gated["client"], gated["name"], gated["versions"]
+    v3 = versions["3"]
+    assert v3.tags["promotion_decision"] == "promoted"
+    assert v3.tags["promotion_vs_version"] == "1"
+
+    v1 = versions["1"]
+    assert v1.tags["archived"] == "true"
+    assert v1.tags["replaced_by"] == "3"
+    assert "archived" not in versions["2"].tags  # nunca foi champion
+
+
+def test_gate_falls_back_to_stored_metric_when_champion_cannot_predict(gated):
+    v4 = gated["versions"]["4"]
+    assert v4.tags["promotion_method"] == "stored_metric_fallback"
+    assert "could not be evaluated" in v4.tags["promotion_reason"]
+    # Mesmo test_f1_macro do champion: não é maior, logo rejeitado
+    assert v4.tags["promotion_decision"] == "rejected"
+    champion = gated["client"].get_model_version_by_alias(gated["name"], "champion")
+    staging = gated["client"].get_model_version_by_alias(gated["name"], "staging")
+    assert (str(champion.version), str(staging.version)) == ("3", "4")
+
+
+def test_gate_decision_is_tagged_on_every_parent_run(gated):
+    parents = gated["parents"]
+    assert list(parents["tags.promotion_decision"]) == [
+        "promoted",
+        "rejected",
+        "promoted",
+        "rejected",
+    ]
+
+
+# --- Regras do gate (unitários) ----------------------------------------------
+
+
+def _holdout():
+    X = pd.DataFrame(
+        {
+            "OP_UNIQUE_CARRIER": ["AA"] * 6 + ["DL"] * 6,
+            "ORIGIN_AIRPORT_ID": [1] * 12,
+        }
+    )
+    y = np.array([0, 1, 2] * 4)
+    return X, y
+
+
+def test_compare_on_holdout_uses_the_same_flights_for_both_models():
+    from src.models import promotion
+
+    X, y = _holdout()
+    perfect, all_zero = y.copy(), np.zeros_like(y)
+    summary, subgroups = promotion.compare_on_holdout(
+        X, y, perfect, all_zero, labels=[0, 1, 2]
+    )
+    assert summary["n_holdout"] == 12
+    assert summary["candidate_f1_macro"] == 1.0
+    assert summary["gain"] == pytest.approx(1.0 - summary["champion_f1_macro"])
+    assert set(subgroups["group"].astype(str)) == {"AA", "DL", "1"}
+    assert (subgroups["drop"] < 0).all()  # o candidato melhora todos
+
+
+def test_decide_requires_minimum_gain():
+    from src.models import promotion
+
+    summary = {"gain": 0.001, "candidate_f1_macro": 0.386, "champion_f1_macro": 0.385}
+    empty = pd.DataFrame(columns=["subgroup", "group", "n_flights", "drop"]).astype(
+        {"n_flights": int, "drop": float}
+    )
+    assert not promotion.decide(summary, empty, min_gain=0.002)["promote"]
+    assert promotion.decide(summary, empty, min_gain=0.0)["promote"]
+
+
+def test_decide_blocks_degraded_important_subgroup_but_ignores_small_ones():
+    from src.models import promotion
+
+    summary = {"gain": 0.01, "candidate_f1_macro": 0.395, "champion_f1_macro": 0.385}
+    subgroups = pd.DataFrame(
+        {
+            "subgroup": ["carrier", "carrier", "origin"],
+            "group": ["AA", "XX", "10397"],
+            "n_flights": [5000, 50, 2000],
+            "drop": [0.005, 0.30, 0.01],
+        }
+    )
+    ok = promotion.decide(
+        summary, subgroups, min_gain=0.002, max_drop=0.02, min_flights=1000
+    )
+    assert ok["promote"]  # XX cai 0.30 mas só tem 50 voos
+    assert ok["n_subgroups_checked"] == 2
+    assert ok["worst_subgroup"]["group"] == "10397"  # o pior dos importantes
+
+    subgroups.loc[0, "drop"] = 0.05  # AA (5000 voos) cai 0.05 > 0.02
+    blocked = promotion.decide(
+        summary, subgroups, min_gain=0.002, max_drop=0.02, min_flights=1000
+    )
+    assert not blocked["promote"]
+    assert blocked["n_subgroups_degraded"] == 1
+    assert "carrier=AA" in blocked["reasons"][1]
