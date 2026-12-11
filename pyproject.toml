@@ -1,0 +1,29 @@
+# Code quality tools (Issue #49). The CI runs the same commands as
+# CONTRIBUTING.md, so a change that passes locally passes in the pipeline.
+
+[tool.ruff]
+target-version = "py313"
+# Black formats to 88 columns; ruff only flags lines it cannot wrap (long strings,
+# URLs) beyond 127, the limit the CI used with flake8.
+line-length = 127
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes: unused imports/variables, undefined names
+    "B",   # flake8-bugbear: likely bugs
+    "I",   # import order (isort rules, compatible with black)
+    "C90", # mccabe complexity
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.bandit]
+# Tests use assert and fixtures with fake secrets on purpose.
+exclude_dirs = ["tests"]

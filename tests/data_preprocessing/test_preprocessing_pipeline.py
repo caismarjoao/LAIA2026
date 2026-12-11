@@ -1,9 +1,9 @@
 import csv
-
-import pytest
-import pandas as pd
 from pathlib import Path
 from unittest.mock import patch
+
+import pandas as pd
+import pytest
 
 from src.data.preprocessing_pipeline import preprocess_data, print_parquet_summary
 from src.inference.contract import LEAKAGE_FEATURES

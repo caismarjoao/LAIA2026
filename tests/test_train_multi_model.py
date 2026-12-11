@@ -531,7 +531,7 @@ def test_gate_rejects_candidate_without_enough_gain_on_same_holdout(gated):
 
 
 def test_gate_promotes_and_archives_previous_champion(gated):
-    client, name, versions = gated["client"], gated["name"], gated["versions"]
+    versions = gated["versions"]
     v3 = versions["3"]
     assert v3.tags["promotion_decision"] == "promoted"
     assert v3.tags["promotion_vs_version"] == "1"
