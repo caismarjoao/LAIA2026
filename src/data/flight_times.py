@@ -29,8 +29,13 @@ def scheduled_times(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     return dep, arr_clock + pd.to_timedelta(day_offset, "D").to_numpy()
 
 
+def outcome_minutes(df: pd.DataFrame, column: str) -> np.ndarray:
+    """An outcome column in minutes; NaN when unknown (e.g. flights being predicted)."""
+    if column not in df.columns:
+        return np.full(len(df), np.nan)
+    return pd.to_numeric(df[column], errors="coerce").to_numpy(dtype="float64")
+
+
 def arrival_delay(df: pd.DataFrame) -> np.ndarray:
     """Signed ARR_DELAY in minutes; NaN when unknown (e.g. flights being predicted)."""
-    if "ARR_DELAY" not in df.columns:
-        return np.full(len(df), np.nan)
-    return pd.to_numeric(df["ARR_DELAY"], errors="coerce").to_numpy(dtype="float64")
+    return outcome_minutes(df, "ARR_DELAY")

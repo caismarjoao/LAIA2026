@@ -1,4 +1,4 @@
-"""Delays of the flights that recently landed at the origin airport (Issue #54).
+"""Delays of the flights that recently landed at / took off from the origin airport (#54).
 
 For each flight, look at the arrivals at its ORIGIN that actually landed in the
 window [cutoff - window_hours, cutoff), with cutoff = CRS_DEP_TIME - lead_minutes:
@@ -8,24 +8,48 @@ window [cutoff - window_hours, cutoff), with cutoff = CRS_DEP_TIME - lead_minute
   ORIGIN_ARR_DELAY_MAX      max ARR_DELAY (minutes)
   ORIGIN_ARR_DELAYED_SHARE  share with ARR_DELAY >= 15 min
 
-Only arrivals are used because the BTS download has no departure delay/time.
-An arrival that lands after the cutoff is not known yet and is ignored; the
-flight itself departs from ORIGIN, so it is never one of these arrivals.
+and (add_origin_departure_features) at the other departures from ORIGIN that
+actually took off (wheels off = scheduled departure + DEP_DELAY + TAXI_OUT) in
+the same kind of window. Only then are both their DEP_DELAY and TAXI_OUT known:
 
-Time zones: an arrival at ORIGIN and the departure from ORIGIN are both local
-times of that airport, so they are compared directly.
+  ORIGIN_DEP_COUNT          number of those departures (0 = none -> other columns missing)
+  ORIGIN_DEP_DELAY_MEAN     mean DEP_DELAY (minutes)
+  ORIGIN_DEP_DELAY_MAX      max DEP_DELAY (minutes)
+  ORIGIN_DEP_DELAYED_SHARE  share with DEP_DELAY >= 15 min
+  ORIGIN_TAXI_OUT_MEAN      mean TAXI_OUT (minutes): ground congestion
+
+A flight that lands / takes off after the cutoff is not known yet and is
+ignored. The flight itself departs from ORIGIN: it is never one of the
+arrivals, and it is explicitly excluded from the departures (it could have
+taken off before its own cutoff only by leaving early, e.g. with lead 0).
+
+Time zones: arrivals at and departures from ORIGIN are all local times of that
+airport, so they are compared directly. Delays are added to the scheduled
+datetime, so flights crossing midnight need no special case.
 """
 
 import numpy as np
 import pandas as pd
 
-from src.data.flight_times import SCHEDULE_COLUMNS, arrival_delay, scheduled_times
+from src.data.flight_times import (
+    SCHEDULE_COLUMNS,
+    arrival_delay,
+    outcome_minutes,
+    scheduled_times,
+)
 
 ORIGIN_DELAY_FEATURES = [
     "ORIGIN_ARR_COUNT",
     "ORIGIN_ARR_DELAY_MEAN",
     "ORIGIN_ARR_DELAY_MAX",
     "ORIGIN_ARR_DELAYED_SHARE",
+]
+ORIGIN_DEPARTURE_FEATURES = [
+    "ORIGIN_DEP_COUNT",
+    "ORIGIN_DEP_DELAY_MEAN",
+    "ORIGIN_DEP_DELAY_MAX",
+    "ORIGIN_DEP_DELAYED_SHARE",
+    "ORIGIN_TAXI_OUT_MEAN",
 ]
 DELAYED_MINUTES = 15
 REQUIRED_COLUMNS = SCHEDULE_COLUMNS + ["ORIGIN_AIRPORT_ID", "DEST_AIRPORT_ID"]
@@ -106,4 +130,69 @@ def add_origin_delay_features(
     out["ORIGIN_ARR_DELAY_MEAN"] = mean
     out["ORIGIN_ARR_DELAY_MAX"] = worst
     out["ORIGIN_ARR_DELAYED_SHARE"] = share
+    return out
+
+
+def add_origin_departure_features(
+    df: pd.DataFrame, *, lead_minutes: int, window_hours: float = 2
+) -> pd.DataFrame:
+    """Return a copy of `df` with ORIGIN_DEPARTURE_FEATURES, in the same row order.
+
+    `lead_minutes` has no default on purpose: same value as the other features
+    from other flights. `DEP_DELAY`/`TAXI_OUT` are read from other flights only;
+    rows without them (e.g. flights being predicted) still get features.
+    """
+    required = SCHEDULE_COLUMNS + ["ORIGIN_AIRPORT_ID"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing columns for origin-departure features: {missing}")
+
+    dep, _ = scheduled_times(df)
+    dep_delay = outcome_minutes(df, "DEP_DELAY")
+    taxi_out = outcome_minutes(df, "TAXI_OUT")
+    scheduled = _to_minutes(dep)
+    cutoff = scheduled - lead_minutes
+    start = cutoff - int(window_hours * 60)
+    known = ~np.isnan(dep_delay) & ~np.isnan(taxi_out)
+    took_off = scheduled + np.nan_to_num(dep_delay + taxi_out).astype("int64")
+    origin = pd.to_numeric(df["ORIGIN_AIRPORT_ID"]).to_numpy()
+
+    count = np.zeros(len(df), dtype="int32")
+    mean, worst, share, taxi = (np.full(len(df), np.nan) for _ in range(4))
+    rank_of = np.full(len(df), -1)  # position among its airport's departures
+
+    for flights in pd.Series(origin).groupby(origin).indices.values():
+        events = flights[known[flights]]
+        if len(events) == 0:
+            continue
+        events = events[np.argsort(took_off[events], kind="stable")]
+        rank_of[events] = np.arange(len(events))
+        delays, taxis = dep_delay[events], taxi_out[events]
+        lo = np.searchsorted(took_off[events], start[flights], side="left")
+        hi = np.searchsorted(took_off[events], cutoff[flights], side="left")
+        rank = rank_of[flights]
+        is_self = (rank >= lo) & (rank < hi)  # never use the flight's own outcome
+        n = hi - lo - is_self
+
+        def window_sum(values):
+            cumulative = np.concatenate([[0.0], np.cumsum(values)])
+            own = np.where(is_self, values[rank], 0.0)
+            return cumulative[hi] - cumulative[lo] - own
+
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean[flights] = window_sum(delays) / n
+            share[flights] = window_sum(delays >= DELAYED_MINUTES) / n
+            taxi[flights] = window_sum(taxis) / n
+        worst[flights] = np.fmax(
+            _range_max(delays, lo, np.where(is_self, rank, hi)),
+            _range_max(delays, np.where(is_self, rank + 1, hi), hi),
+        )
+        count[flights] = n
+
+    out = df.copy()
+    out["ORIGIN_DEP_COUNT"] = count
+    out["ORIGIN_DEP_DELAY_MEAN"] = mean
+    out["ORIGIN_DEP_DELAY_MAX"] = worst
+    out["ORIGIN_DEP_DELAYED_SHARE"] = share
+    out["ORIGIN_TAXI_OUT_MEAN"] = taxi
     return out

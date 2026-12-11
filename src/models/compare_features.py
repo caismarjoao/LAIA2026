@@ -4,7 +4,7 @@ Experimental only: models are not registered, because the API does not send
 these columns yet (they need the previous-flight lookup, #61).
 
 Usage: python -m src.models.compare_features
-  FEATURE_GROUP=previous_leg | origin_delays | previous_leg,origin_delays
+  FEATURE_GROUP=previous_leg | origin_delays | origin_departures | previous_leg,origin_delays
   MODEL_TYPE=<default_model>  TRAIN_FRACTION=0.2  SPLIT_DATE=2023-07-01
 """
 
@@ -16,7 +16,10 @@ import mlflow
 import pandas as pd
 
 from src.data.clean_data import input_features
-from src.data.origin_delay_features import ORIGIN_DELAY_FEATURES
+from src.data.origin_delay_features import (
+    ORIGIN_DELAY_FEATURES,
+    ORIGIN_DEPARTURE_FEATURES,
+)
 from src.data.previous_leg_features import PREVIOUS_LEG_NUMERIC, PREVIOUS_LEG_STATUS
 from src.models.model_factory import (
     build_pipeline,
@@ -37,6 +40,7 @@ FEATURE_GROUPS = {
         "low_card": [PREVIOUS_LEG_STATUS],
     },
     "origin_delays": {"numeric": ORIGIN_DELAY_FEATURES, "low_card": []},
+    "origin_departures": {"numeric": ORIGIN_DEPARTURE_FEATURES, "low_card": []},
 }
 
 SPLIT_DATE = os.environ.get("SPLIT_DATE", DEFAULT_SPLIT_DATE)
