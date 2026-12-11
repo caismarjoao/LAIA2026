@@ -1,15 +1,18 @@
-"""Model monitoring exporter: drift and live performance on one /metrics (Issue #75).
+"""Model monitoring exporter: drift, performance and subgroups on one /metrics.
 
-Runs in its own container on the VM, next to the API, reading the same
-prediction log (read-only connections). Two loops:
+Issues #75 and #77. Runs in its own container on the VM, next to the API, reading
+the same prediction log (read-only connections). Three loops:
 
 - drift (src/monitoring/drift_job.py) every --drift-interval seconds on the last
   --window-hours of live traffic; it also keeps writing the drift report and
   history to --out;
 - performance (src/monitoring/performance_job.py) every --performance-interval
-  seconds, for every mode in --modes.
+  seconds, for every mode in --modes;
+- subgroup degradation (src/monitoring/subgroups.py, calibrated thresholds) every
+  --subgroup-interval seconds on live traffic, writing its report and history to
+  --subgroup-out.
 
-Both results are kept in memory and served together on /metrics, which
+The results are kept in memory and served together on /metrics, which
 Prometheus scrapes (deploy/monitoring/prometheus/prometheus.yml). A failed run
 keeps serving the previous values and sets its *_last_run_success to 0.
 
@@ -23,11 +26,17 @@ import threading
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 
-from src.monitoring import drift, drift_job, performance, performance_job
+from src.monitoring import drift, drift_job, performance, performance_job, subgroups
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PERFORMANCE_INTERVAL = 600
+# Prefix of each job's metrics (for its *_last_run_success).
+PREFIXES = {
+    "drift": "flight_delay_drift",
+    "performance": "flight_delay_perf",
+    "subgroups": "flight_delay_subgroup",
+}
 
 
 class Exporter:
@@ -38,6 +47,7 @@ class Exporter:
         self._parts = {
             "drift": drift_job.render_metrics(None, last_run_ok=False),
             "performance": performance_job.failed_metrics(),
+            "subgroups": subgroups.render_metrics(None, last_run_ok=False),
         }
 
     def update(self, name: str, text: str) -> None:
@@ -45,7 +55,7 @@ class Exporter:
             self._parts[name] = text
 
     def mark_failed(self, name: str) -> None:
-        metric = f"flight_delay_{'perf' if name == 'performance' else name}"
+        metric = PREFIXES[name]
         with self._lock:
             self._parts[name] = self._parts[name].replace(
                 f"{metric}_last_run_success 1", f"{metric}_last_run_success 0"
@@ -84,6 +94,29 @@ def run_performance(exporter: Exporter, args) -> None:
     except Exception:
         logger.exception("Performance run failed")
         exporter.mark_failed("performance")
+
+
+def run_subgroups(exporter: Exporter, args, reference: dict | None) -> None:
+    try:
+        if reference is None:
+            raise RuntimeError(f"no subgroup reference in {args.subgroup_reference}")
+        report = subgroups.run_once(
+            args.db, reference, args.window_hours, "live", args.subgroup_out
+        )
+        exporter.update("subgroups", subgroups.render_metrics(report))
+        logger.info("Subgroup run: %s", report["status"])
+    except Exception:
+        logger.exception("Subgroup run failed")
+        exporter.mark_failed("subgroups")
+
+
+def _load_subgroup_reference(path) -> dict | None:
+    """None (job reported as failing) instead of stopping drift and performance."""
+    try:
+        return subgroups.load_reference(path)
+    except Exception:
+        logger.exception("Subgroup reference not loaded: %s", path)
+        return None
 
 
 def _every(seconds: int, job, stop: threading.Event, name: str) -> threading.Thread:
@@ -140,6 +173,11 @@ def parse_args(argv=None):
     parser.add_argument(
         "--performance-interval", type=int, default=DEFAULT_PERFORMANCE_INTERVAL
     )
+    parser.add_argument("--subgroup-reference", default=subgroups.DEFAULT_REFERENCE)
+    parser.add_argument("--subgroup-out", default=None, help="subgroup report folder")
+    parser.add_argument(
+        "--subgroup-interval", type=int, default=subgroups.DEFAULT_INTERVAL
+    )
     return parser.parse_args(argv)
 
 
@@ -158,6 +196,13 @@ def main(argv=None):
         lambda: run_performance(exporter, args),
         stop,
         "performance",
+    )
+    subgroup_reference = _load_subgroup_reference(args.subgroup_reference)
+    _every(
+        args.subgroup_interval,
+        lambda: run_subgroups(exporter, args, subgroup_reference),
+        stop,
+        "subgroups",
     )
     logger.info("Monitoring metrics on %s:%d/metrics", args.host, args.port)
     try:

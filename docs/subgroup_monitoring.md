@@ -95,12 +95,14 @@ há companhias, com valores próximos dos de n = 1000.)
 - `subgroups.csv`: uma linha por grupo avaliado;
 - `subgroups_history.csv`: acrescenta as linhas de cada execução (série temporal);
 - `subgroups.prom`: métricas `flight_delay_subgroup_*`, servidas por
-  `python -m src.monitoring.subgroups serve` (porta 9109).
+  `python -m src.monitoring.subgroups serve` (porta 9109). Na VM, o exportador
+  de monitorização (`src/monitoring/exporter.py`, porta 9108) corre este job de
+  hora a hora e escreve as saídas em `/app/logs/subgroups`.
 
 Métricas por grupo (labels `kind`, `group`): `status`, `macro_f1`,
 `local_degradation` e `labelled_flights`. Regras de alerta:
-`monitoring/prometheus/subgroup_alerts.yml`. Operação na VM: `README_VM.md`,
-secção 9.
+`deploy/monitoring/prometheus/rules/subgroups.yml` (notificadas no Discord, ver
+`README_VM.md`, secção 8.6).
 
 ## Referência
 

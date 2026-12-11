@@ -198,6 +198,8 @@ jobs:
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
           # Grafana admin password (monitoring is skipped while it is not set)
           GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          # Discord webhook for Alertmanager (alerts are not notified while unset)
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           EXPECTED_VM_IP: "10.17.0.220"
         run: |
           set -euo pipefail

@@ -146,10 +146,35 @@ deploy_monitoring() {
         mv -- "$staging" "$MONITORING_DIR"
     fi
 
+    # Alertmanager (issue #77) needs the Discord webhook. The secret is written
+    # outside the repository and the configuration folder, so it never changes
+    # the configuration hash and is never copied with it.
+    local services=(prometheus grafana monitoring-exporter) webhook_changed=false
+    export ALERTMANAGER_SECRETS_DIR="$DEPLOY_DIR/secrets"
+    if [[ -n "${DISCORD_WEBHOOK_URL:-}" ]]; then
+        local webhook_file="$ALERTMANAGER_SECRETS_DIR/discord_webhook_url"
+        install -d -m 755 "$ALERTMANAGER_SECRETS_DIR"
+        if [[ ! -f "$webhook_file" ]] ||
+            [[ "$(cat "$webhook_file")" != "$DISCORD_WEBHOOK_URL" ]]; then
+            # Alertmanager runs as "nobody" in its container: the file must be
+            # world-readable (the home folder itself is not open to other users).
+            (umask 022 && printf '%s' "$DISCORD_WEBHOOK_URL" > "$webhook_file.tmp")
+            mv -- "$webhook_file.tmp" "$webhook_file"
+            webhook_changed=true
+        fi
+        services+=(alertmanager)
+    else
+        echo "WARNING: DISCORD_WEBHOOK_URL secret is not set; alerts are not notified"
+    fi
+
     echo "Deploying monitoring (configuration $hash)..."
-    if ! "${COMPOSE[@]}" up -d --no-build prometheus grafana monitoring-exporter; then
+    if ! "${COMPOSE[@]}" up -d --no-build "${services[@]}"; then
         echo "WARNING: monitoring containers could not be started"
         return 0
+    fi
+    # Same mount path with a new webhook: Alertmanager reads it again on restart.
+    if [[ "$webhook_changed" == true ]]; then
+        "${COMPOSE[@]}" restart alertmanager > /dev/null || true
     fi
 
     # Keep only the configuration in use.
@@ -159,6 +184,9 @@ deploy_monitoring() {
     wait_for_url prometheus http://127.0.0.1:9090/-/ready || true
     wait_for_url grafana http://127.0.0.1:3000/api/health || true
     wait_for_url monitoring-exporter http://127.0.0.1:9108/metrics || true
+    if [[ -n "${DISCORD_WEBHOOK_URL:-}" ]]; then
+        wait_for_url alertmanager http://127.0.0.1:9093/-/ready || true
+    fi
 }
 
 # Each deploy pulls a new inference image; without this the old ones fill the

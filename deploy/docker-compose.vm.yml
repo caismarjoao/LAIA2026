@@ -80,8 +80,9 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Model performance (from /labels) and input drift, computed from the
-  # prediction log and exposed on 127.0.0.1:9108/metrics (issue #75). Same image
+  # Model performance (from /labels), subgroup degradation and input drift,
+  # computed from the prediction log and exposed on 127.0.0.1:9108/metrics
+  # (issues #75 and #77). Same image
   # as the API, so code and drift reference match the deployed version.
   monitoring-exporter:
     image: ${INFERENCE_IMAGE:?INFERENCE_IMAGE is required}
@@ -99,10 +100,37 @@ services:
       - --modes=live,sandbox
       - --performance-interval=600
       - --drift-interval=3600
+      - --subgroup-out=/app/logs/subgroups
+      - --subgroup-interval=3600
     # Not mounted read-only: SQLite in WAL mode needs to write the -shm file even
     # for readers. The code only opens the database with mode=ro connections.
     volumes:
       - prediction_logs:/app/logs
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Groups the alerts from Prometheus and notifies Discord (issue #77).
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    container_name: flight-delay-alertmanager
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      # No authentication: loopback only, like Prometheus.
+      - --web.listen-address=127.0.0.1:9093
+      - --web.external-url=http://127.0.0.1:9093
+      # Single instance: no cluster gossip port (9094 on all interfaces by default).
+      - --cluster.listen-address=
+    volumes:
+      - ${MONITORING_DIR:-./monitoring}/alertmanager:/etc/alertmanager:ro
+      # discord_webhook_url, written by the deploy from the GitHub secret.
+      - ${ALERTMANAGER_SECRETS_DIR:-./secrets}:/etc/alertmanager-secrets:ro
+      - alertmanager_data:/alertmanager
     logging:
       driver: json-file
       options:
@@ -140,3 +168,5 @@ volumes:
   # Metrics history (90 days / 5 GB) and Grafana users, sessions and settings.
   prometheus_data:
   grafana_data:
+  # Silences and notification state of Alertmanager.
+  alertmanager_data:
