@@ -77,7 +77,8 @@ def call(method, path, body=None):
         method=method,
     )
     try:
-        with urlopen(request, timeout=60) as response:
+        # INFERENCE_URL is set by whoever runs this test (http to the API).
+        with urlopen(request, timeout=60) as response:  # nosec B310
             return response.status, json.load(response)
     except HTTPError as exc:
         return exc.code, json.loads(exc.read() or b"null")
@@ -103,7 +104,9 @@ def main():
     # 1. Spec format: {"classifications": [...]} with one category per instance.
     status, body = classify(INSTANCES)
     check(status == 200, f"/classify with {len(INSTANCES)} raw BTS records -> {status}")
-    check(set(body) == {"classifications"}, f"response has only 'classifications': {body}")
+    check(
+        set(body) == {"classifications"}, f"response has only 'classifications': {body}"
+    )
     labels = body["classifications"]
     check(len(labels) == len(INSTANCES), "one classification per instance")
     check(set(labels) <= VALID_CATEGORIES, f"valid categories: {labels}")
@@ -115,10 +118,15 @@ def main():
     # 3. Batch inference: larger batch, reversed order must reverse the output.
     big = INSTANCES * 200
     status, body = classify(big)
-    check(status == 200 and len(body["classifications"]) == len(big),
-          f"batch of {len(big)} instances")
+    check(
+        status == 200 and len(body["classifications"]) == len(big),
+        f"batch of {len(big)} instances",
+    )
     status, body = classify(big[::-1])
-    check(body["classifications"] == (labels * 200)[::-1], "reversed batch -> reversed output")
+    check(
+        body["classifications"] == (labels * 200)[::-1],
+        "reversed batch -> reversed output",
+    )
 
     # 4. Empty batch.
     status, body = classify([])

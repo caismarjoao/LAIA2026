@@ -43,13 +43,13 @@ import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from mlflow import MlflowClient
 from mlflow.models import infer_signature
+from sklearn.dummy import DummyClassifier
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
     classification_report,
     confusion_matrix,
 )
-from sklearn.dummy import DummyClassifier
 from sklearn.utils.multiclass import unique_labels
 
 from src.data.clean_data import (

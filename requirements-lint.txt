@@ -1,0 +1,5 @@
+# Code quality tools (Issue #49), pinned so the CI and every laptop format and
+# lint the same way. Used by the "Lint and Security" CI job and by requirements.txt.
+black==26.12.0
+ruff==0.17.7
+bandit==1.9.4

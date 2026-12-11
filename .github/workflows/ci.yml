@@ -12,8 +12,39 @@ permissions:
   contents: read
 
 jobs:
-  quality-and-testing:
-    name: Quality, Security and Tests
+  # Fast checks (Issue #49): same commands as CONTRIBUTING.md, tools pinned in
+  # requirements-lint.txt, configuration in pyproject.toml. Any finding fails.
+  lint:
+    name: Lint and Security
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-lint.txt
+
+      - name: Install Lint Tools
+        run: python -m pip install -r requirements-lint.txt
+
+      - name: Check Code Formatting (Black)
+        run: black --check --diff src/ tests/ scripts/ deploy/ monitoring/
+
+      - name: Lint (Ruff)
+        run: ruff check --output-format=github .
+
+      # Medium and high severity fail the job; justified exceptions are marked
+      # in the code with "# nosec <test id>" and a comment explaining why.
+      - name: Security Scan (Bandit)
+        run: bandit -r src/ deploy/ scripts/ -c pyproject.toml --severity-level medium
+
+  tests:
+    name: Tests
     runs-on: ubuntu-latest
 
     steps:
@@ -34,35 +65,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      # 4. Check formatting
-      - name: Check Code Formatting (Black)
-        run: |
-          black --check src/ tests/
-
-      # 5. Linting
-      - name: Code Linting (Flake8)
-        run: |
-          flake8 src/ tests/ \
-            --count \
-            --select=E9,F63,F7,F82 \
-            --show-source \
-            --statistics
-
-          flake8 src/ tests/ \
-            --count \
-            --exit-zero \
-            --max-complexity=10 \
-            --max-line-length=127 \
-            --statistics
-
-      # 6. Security analysis
-      - name: Security Scan (Bandit)
-        run: |
-          bandit -r src/ \
-            -c pyproject.toml \
-            --ignore-nosec || true
-
-      # 7. Automated tests
+      # 4. Automated tests
       - name: Run Tests & Coverage (Pytest)
         env:
           PYTHONPATH: .
@@ -72,7 +75,7 @@ jobs:
             --cov-report=term-missing \
             --cov-fail-under=85
 
-      # 8. Verify inference Docker image
+      # 5. Verify inference Docker image
       - name: Verify Inference Docker Build
         run: |
           docker build \

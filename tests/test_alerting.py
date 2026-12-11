@@ -12,13 +12,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-import yaml
 
 from src.monitoring import alert_demo, exporter
 from tests.test_api import client, model, no_prediction_log  # noqa: F401 (fixtures)
 from tests.test_monitoring_config import (
-    ROOT,
     MONITORING,
+    ROOT,
     exported_metric_names,
     load_yaml,
     monitoring_metric_names,
@@ -288,6 +287,6 @@ def test_demo_errors_sends_invalid_classify_requests(fake_server):
     assert server.received[0][1] == alert_demo.INVALID_BODY
 
 
-def test_demo_invalid_body_is_rejected_by_the_api(client):
+def test_demo_invalid_body_is_rejected_by_the_api(client):  # noqa: F811 (fixture)
     response = client.post("/classify", json=alert_demo.INVALID_BODY)
     assert response.status_code == 422

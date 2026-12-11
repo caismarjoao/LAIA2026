@@ -77,7 +77,7 @@ def network(seed, tails=200, legs=10):
             minutes = int(rng.integers(40, 600))
             rows.append((f"N{t:03d}", here, dest, dep, dep + minutes * MINUTE, minutes))
             here, dep = dest, dep + (minutes + int(rng.integers(30, 300))) * MINUTE
-    tail, origin, dest, dep_utc, arr_utc, minutes = map(list, zip(*rows))
+    tail, origin, dest, dep_utc, arr_utc, minutes = map(list, zip(*rows, strict=True))
     local_dep = pd.Series(dep_utc) + pd.to_timedelta(
         pd.Series(origin).map(UTC_OFFSET), "h"
     )
