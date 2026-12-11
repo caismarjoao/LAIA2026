@@ -1,9 +1,12 @@
 """Fail fast if the shipped model and the published API contract disagree.
 
 The allowlist (MODEL_FEATURES) is the critical anti-leakage mechanism:
-the endpoint cannot pass any other flight attributes to the model.
+the endpoint cannot pass any other flight attributes to the model. A model may
+also use features from other flights (#54, #55); those are never taken from the
+request, only computed by the lookup service (src/inference/lookup.py).
 """
 
+from src.inference.lookup import LOOKUP_FEATURES
 from src.inference.schemas import (
     CLASS_LABELS,
     MODEL_FEATURES,
@@ -40,15 +43,22 @@ LEAKAGE_FEATURES = {
 }
 
 
-def assert_model_contract(model):
+def assert_model_contract(model) -> list[str]:
+    """Check the model against the contract; return the lookup features it needs.
+
+    The model's features must be one request contract (MODEL_FEATURES, or
+    LEGACY_MODEL_FEATURES) plus, optionally, any of LOOKUP_FEATURES.
+    """
     if not hasattr(model, "feature_names_in_"):
         raise RuntimeError(
             "Model is missing feature_names_in_ (cannot verify input contract)"
         )
 
     actual = list(model.feature_names_in_)
+    from_lookup = [c for c in actual if c in LOOKUP_FEATURES]
+    from_request = [c for c in actual if c not in LOOKUP_FEATURES]
     expected = next(
-        (list(c) for c in SUPPORTED_FEATURE_CONTRACTS if set(c) == set(actual)),
+        (list(c) for c in SUPPORTED_FEATURE_CONTRACTS if set(c) == set(from_request)),
         list(MODEL_FEATURES),
     )
     forbidden = sorted(set(actual) & LEAKAGE_FEATURES)
@@ -57,8 +67,8 @@ def assert_model_contract(model):
             f"Model contains post-departure / target fields: {forbidden}"
         )
 
-    missing_in_api = sorted(set(actual) - set(expected))
-    missing_in_model = sorted(set(expected) - set(actual))
+    missing_in_api = sorted(set(from_request) - set(expected))
+    missing_in_model = sorted(set(expected) - set(from_request))
     if missing_in_api or missing_in_model or len(actual) != len(set(actual)):
         raise RuntimeError(
             "API/model feature contract mismatch: "
@@ -75,3 +85,4 @@ def assert_model_contract(model):
         raise RuntimeError(
             f"Model classes {unknown} have no category name in CLASS_LABELS"
         )
+    return from_lookup

@@ -10,6 +10,8 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      # Parâmetros das features, do lookup e dos modelos (#67)
+      - "configs/**"
       - "requirements-*.txt"
       # Lint tools only (CI job "Lint and Security", #49): no retraining.
       - "!requirements-lint.txt"
@@ -47,6 +49,21 @@ jobs:
           docker run --rm \
             -v /home/admin/data:/app/data \
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
+
+      # Lookup store da API (#61, #67): as features de outros voos são calculadas
+      # na inferência a partir do download BTS (data/raw/bts/2024..2026), com o
+      # mesmo código e a mesma config deste commit. Só reconstrói se os ficheiros
+      # ou os parâmetros mudaram (~1-2 min; senão ~segundos). A API lê
+      # ~/lookup/store; sem dados na janela, o pipeline do modelo imputa a
+      # mediana do treino, como no treino (não há fallback.json).
+      - name: Lookup store
+        run: |
+          mkdir -p /home/admin/lookup
+          docker run --rm \
+            -v /home/admin/data:/app/data:ro \
+            -v /home/admin/lookup:/app/lookup \
+            flight-train:${{ github.sha }} python -m src.inference.lookup refresh \
+              --raw /app/data/raw/bts --out /app/lookup/store
 
       # Merges (push na main): modo rápido, só o HGB com 10% na seleção e no
       # retreino, porque cada merge em src/ volta a treinar.

@@ -14,8 +14,9 @@ from pydantic import ValidationError
 
 from src.inference import metrics
 from src.inference.contract import assert_model_contract
+from src.inference.lookup import FlightLookup
 from src.inference.model_loader import load_registered_model
-from src.inference.predict import predict_flights
+from src.inference.predict import add_lookup_features, predict_flights
 from src.inference.prediction_log import PredictionLogger
 from src.inference.schemas import (
     ClassifyRequest,
@@ -35,7 +36,9 @@ _MAX_LOGGED_BODY = 500
 async def lifespan(app: FastAPI):
     model, info = load_registered_model()
     # A wrong or leaky model must NOT be served.
-    assert_model_contract(model)
+    lookup_features = assert_model_contract(model)
+    app.state.lookup = _open_lookup(lookup_features)
+    app.state.lookup_features = lookup_features
     app.state.model, app.state.model_info = model, info
     metrics.set_model_info(info)
 
@@ -49,6 +52,28 @@ async def lifespan(app: FastAPI):
     finally:
         if prediction_logger is not None:
             prediction_logger.close()
+
+
+def _open_lookup(features: list[str]) -> FlightLookup | None:
+    """The lookup store, only if the model uses features from other flights.
+
+    Without the store every flight would look like one with no other flights
+    (counts 0, values imputed), which the model rarely saw in training, so the
+    API refuses to start instead (the deploy health check then rolls back).
+    """
+    if not features:
+        return None
+    lookup = FlightLookup.from_env()
+    if lookup is None:
+        raise RuntimeError(
+            f"The model uses features from other flights {features}, but there is "
+            "no lookup store (LOOKUP_STORE_PATH, built by the Train workflow)"
+        )
+    missing = sorted(set(features) - set(lookup.feature_names))
+    if missing:
+        raise RuntimeError(f"The lookup store does not compute {missing}")
+    logger.info("Lookup store: %s", lookup.describe())
+    return lookup
 
 
 app = FastAPI(
@@ -100,7 +125,12 @@ def prometheus_metrics():
 
 @app.get("/health")
 def health(request: Request):
-    return {"status": "ok", "model": request.app.state.model_info}
+    lookup = request.app.state.lookup
+    return {
+        "status": "ok",
+        "model": request.app.state.model_info,
+        "lookup": lookup.describe() if lookup is not None else None,
+    }
 
 
 @app.get("/features")
@@ -116,12 +146,14 @@ def classify(payload: ClassifyRequest, request: Request):
         request.state.request_id = payload.request_id
     flights = [instance.to_model_features() for instance in payload.instances]
     try:
+        flights = _with_lookup_features(request.app.state, flights)
         labels = predict_flights(request.app.state.model, flights)
         # Explicit output validation. Invalid model output is a SERVER error.
         response = ClassifyResponse(classifications=labels)
         if len(response.classifications) != len(flights):
             raise ValueError("Wrong output count")
-    except (ValueError, TypeError, RuntimeError, ValidationError):
+    except (ValueError, TypeError, RuntimeError, ValidationError, OSError):
+        # OSError: the lookup store could not be read.
         logger.exception("Inference or response validation failed")
         # Logged above; the client only gets the generic 500.
         raise HTTPException(status_code=500, detail="Inference failed") from None
@@ -129,6 +161,19 @@ def classify(payload: ClassifyRequest, request: Request):
     metrics.observe_predictions(response.classifications, payload.mode)
     _log_predictions(request, flights, response.classifications, payload.mode)
     return response
+
+
+def _with_lookup_features(state, flights: list[dict]) -> list[dict]:
+    """Flights plus the features from other flights, if the model uses them."""
+    if state.lookup is None or not flights:
+        return flights
+    started = time.perf_counter()
+    flights = add_lookup_features(state.lookup, state.lookup_features, flights)
+    stats = state.lookup.last_stats
+    metrics.observe_lookup(time.perf_counter() - started, stats.get("days_missing", 0))
+    if stats.get("days_missing"):
+        logger.warning("Lookup: %s day(s) not in the store", stats["days_missing"])
+    return flights
 
 
 def _log_predictions(

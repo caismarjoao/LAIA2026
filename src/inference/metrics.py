@@ -17,6 +17,11 @@ Delayed labels (/labels):
 Model:
 - model_info{name, alias, version} = 1               (the model being served)
 
+Lookup of features from other flights (only when the model uses them, #67):
+- lookup_duration_seconds                            (histogram, per request)
+- lookup_missing_days_total                          (flight dates not in the
+                                                     store: features fall back)
+
 Label values are kept to small, fixed sets so the number of time series stays
 bounded: `endpoint` is the route template (unknown paths become "unmatched")
 and `mode` is "live", "sandbox", "smoke" (post-deploy smoke test) or "unknown".
@@ -84,6 +89,15 @@ MODEL_INFO = Gauge(
     "Model currently served (value is always 1).",
     ["name", "alias", "version"],
 )
+LOOKUP_LATENCY = Histogram(
+    "lookup_duration_seconds",
+    "Time to compute the features from other flights for one /classify request.",
+    buckets=_LATENCY_BUCKETS,
+)
+LOOKUP_MISSING_DAYS = Counter(
+    "lookup_missing_days_total",
+    "Days needed by /classify that are not in the lookup store (features fall back).",
+)
 
 
 def mode_label(mode: str | None) -> str:
@@ -108,6 +122,11 @@ def observe_request(endpoint: str, method: str, status: int, seconds: float) -> 
 def observe_predictions(categories: list[str], mode: str | None) -> None:
     BATCH_SIZE.observe(len(categories))
     _count(PREDICTIONS, categories, mode_label(mode))
+
+
+def observe_lookup(seconds: float, missing_days: int) -> None:
+    LOOKUP_LATENCY.observe(seconds)
+    LOOKUP_MISSING_DAYS.inc(missing_days)
 
 
 def observe_classify_error(error_type: str) -> None:
