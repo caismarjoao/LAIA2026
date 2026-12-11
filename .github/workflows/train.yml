@@ -67,15 +67,14 @@ jobs:
       # Merges (push na main): modo rápido, só o HGB com 10% na seleção e no
       # retreino, porque cada merge em src/ volta a treinar.
       # Treino manual (Run workflow) e retreino por API (repository_dispatch):
-      # fluxo completo, os 3 modelos com seleção a 50% e o vencedor retreinado com
-      # 50% de todos os dados. Com 100% (13,3M voos) o retreino morre sem memória
-      # na VM (exit 137): a matriz pré-processada tem 4 GB em float64 e o early
-      # stopping do HGB copia-a.
+      # fluxo completo, os 3 modelos comparados com 10% do treino (com as 21
+      # colunas, a 50% a Regressão Logística esgota a memória da VM) e o vencedor
+      # retreinado com 100% dos dados (treino + teste), só se o gate o promover.
       - name: Treino
         env:
           TRAIN_MODELS: ${{ github.event_name == 'push' && 'hist_gradient_boosting' || '' }}
-          TRAIN_FRACTION: ${{ github.event_name == 'push' && '0.1' || '0.5' }}
-          REFIT_FRACTION: ${{ github.event_name == 'push' && '0.1' || '0.5' }}
+          TRAIN_FRACTION: "0.1"
+          REFIT_FRACTION: ${{ github.event_name == 'push' && '0.1' || '1.0' }}
         run: |
           mkdir -p outputs
           # "-e VAR" sem valor só passa a variável se estiver definida acima;
