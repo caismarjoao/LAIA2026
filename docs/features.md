@@ -27,7 +27,7 @@ Código: [`src/data/previous_leg_features.py`](../src/data/previous_leg_features
 - `TAIL_NUM` nulo/vazio, cadeia quebrada (voo anterior noutro aeroporto) ou intervalo > 24 h → status 0, valores em falta.
 
 ### Fusos horários
-A chegada do voo anterior e a partida atual acontecem **no mesmo aeroporto**, logo ambas estão na mesma hora local e comparam-se diretamente. A data da chegada programada (voos que passam a meia-noite) é corrigida com `CRS_ELAPSED_TIME`.
+A chegada do voo anterior e a partida atual acontecem **no mesmo aeroporto**, logo ambas estão na mesma hora local e comparam-se diretamente. A data da chegada programada (voos que passam a meia-noite) é corrigida com `CRS_ELAPSED_TIME`. Os voos de cada avião são ordenados pela hora local de partida, com Guam e Saipan um dia atrás, porque estão do outro lado da linha de data (ver [Prova automática](#prova-automática-anti-leakage-issue-68)).
 
 ### Evidência (2022–2023, 13,3M voos)
 - Em 98,1% dos casos o voo anterior aterra mesmo na origem do voo atual; status: 91,5% (1) · 4,5% (2) · 4,0% (0).
@@ -123,3 +123,35 @@ Sozinhas, as partidas valem quase o mesmo que as chegadas, mas acrescentam pouco
 
 ### Inferência
 Como as outras features de outros voos, precisa do lookup (#61) com a mesma função e o mesmo `lead_minutes`; o modelo de produção ainda não a usa. Para o tráfego `live`, só tem valor se houver partidas do mesmo dia com `DEP_DELAY`/`TAXI_OUT` conhecidos no momento da previsão – ver #89.
+
+## Prova automática anti-leakage (Issue #68)
+
+[`tests/data_preprocessing/test_anti_leakage.py`](../tests/data_preprocessing/test_anti_leakage.py) corre na CI com a configuração de produção, através de `add_other_flight_features`. É o mesmo caminho do treino e do lookup (#61).
+
+- **Rede sintética com horas reais em UTC:** 2000 voos de 200 aviões, com fusos de UTC−11 a UTC+10 (Guam e Saipan, do outro lado da linha de data) e muitos voos a passar a meia-noite. Os voos são escritos como no BTS: hora local, sem fuso. Um oráculo, que não reutiliza o código de horas do projeto, sabe quando cada voo aterrou ou descolou de facto.
+- **O futuro nunca muda uma feature:** para vários instantes T, todos os resultados (`ARR_DELAY`, `DEP_DELAY`, `TAXI_OUT`) que acontecem depois de T são alterados, e as features de **todos** os voos com cutoff ≤ T têm de ficar iguais (cerca de 9 000 verificações por rede). Para 40 voos sorteados, o próprio resultado também é alterado, incluindo uma partida antes do próprio cutoff.
+- **Controlo:** alterar resultados já conhecidos muda as features das três famílias, por isso o teste não passa por não verificar nada.
+- **Casos de fuso:**
+  - HNL 15:10 → GUM 19:00 aterra no dia **seguinte**;
+  - GUM 08:05 → HNL 19:15 aterra no dia **anterior**;
+  - um horário inconsistente (`CRS_ELAPSED_TIME` errado, implica 12 h de diferença entre fusos vizinhos) nunca é usado.
+- **Período de avaliação:** `dataset.years` só tem anos anteriores a 2024, e `load_dataset` (usado pelo treino, pelo tuning e pelas comparações) **recusa** qualquer voo com `FL_DATE` ≥ 2024-01-01.
+
+**Bug encontrado e corrigido.** A data de chegada assumia sempre menos de 12 h de diferença entre fusos. Entre Guam/Saipan (UTC+10) e o resto dos EUA são cerca de 20 h:
+
+- HNL→GUM ficava a aterrar um dia **antes** da realidade. As partidas de GUM desse dia podiam ver um atraso que só acontecia no dia seguinte: **leak**.
+- GUM→HNL ficava um dia **depois**, e as partidas de HNL viam chegadas antigas no dia errado.
+- A ordenação pela hora local separava os voos de um avião que passa por Guam.
+
+Os testes gerais falham com o código anterior nas três redes e passam com a correção (`src/data/flight_times.py`):
+
+- um dia a mais ou a menos nas rotas que cruzam a linha de data;
+- ordenação dos voos de cada avião com Guam e Saipan um dia atrás;
+- chegada desconhecida (nunca usada) quando o horário implica mais de 10 h de diferença.
+
+Impacto nos dados de 2022–2023:
+
+- mudam as features de **12 779 voos (0,10 %)**, todos em HNL, GUM e nas ligações seguintes dos mesmos aviões;
+- na maior parte o código antigo **perdia** informação: 1 763 voos passam a ter voo anterior (estado 0 → 1);
+- o leak não chegou a acontecer nestes dados, porque os horários da United não põem partidas de GUM na janela e o limite de 24 h descartava esses voos;
+- teria acontecido com outros horários, ou no lookup sobre 2024–2026.

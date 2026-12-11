@@ -110,6 +110,8 @@ TRAIN_MODELS = [
 SPLIT_DATE = os.environ.get("SPLIT_DATE", DEFAULT_SPLIT_DATE)
 COMPARE_RANDOM_SPLIT = os.environ.get("COMPARE_RANDOM_SPLIT", "false").lower() == "true"
 RANDOM_STATE = 42
+# Primeiro dia do período de avaliação (#68): load_dataset recusa voos a partir dele.
+EVALUATION_START = "2024-01-01"
 
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
 MLFLOW_EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT_NAME") or "flight_delay_training"
@@ -221,6 +223,13 @@ def load_dataset(data_path: Path, extra_columns=()) -> pd.DataFrame:
         df["FL_DATE"] = pd.to_datetime(
             dict(year=df["YEAR"], month=df["MONTH"], day=df["DAY_OF_MONTH"])
         ).dt.strftime("%Y-%m-%d")
+
+    # #68: o período de avaliação (leaderboard) nunca entra no treino.
+    if (df["FL_DATE"] >= EVALUATION_START).any():
+        raise ValueError(
+            f"{data_path} tem voos com FL_DATE >= {EVALUATION_START} "
+            "(período de avaliação): o treino só pode usar dados anteriores"
+        )
 
     return df.astype(
         {

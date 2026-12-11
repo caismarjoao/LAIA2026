@@ -7,8 +7,8 @@ used if it was already known at prediction time (`cutoff` = CRS_DEP_TIME minus
 
 Time zones: the previous leg's arrival and the current departure happen at the
 same airport, so both are local times of that airport and can be compared
-directly. Scheduled arrivals after midnight are placed on the right day using
-CRS_ELAPSED_TIME.
+directly. Scheduled arrivals after midnight, or across the date line (Guam,
+Saipan), are placed on the right day (src/data/flight_times.py, #68).
 
 PREV_LEG_STATUS
   0 no usable previous leg (unknown TAIL_NUM, chain broken, or > max_gap_hours)
@@ -20,7 +20,7 @@ PREV_LEG_STATUS
 import numpy as np
 import pandas as pd
 
-from src.data.flight_times import arrival_delay, scheduled_times
+from src.data.flight_times import arrival_delay, date_line_days, scheduled_times
 
 PREVIOUS_LEG_NUMERIC = ["PREV_ARR_DELAY", "PREV_SCHED_TURNAROUND", "PREV_GROUND_SLACK"]
 PREVIOUS_LEG_STATUS = "PREV_LEG_STATUS"
@@ -55,11 +55,17 @@ def add_previous_leg_features(
 
     dep, sched_arr = scheduled_times(df)
     arr_delay = arrival_delay(df)
+    # Legs are ordered by local departure, which beyond the date line reads a
+    # day ahead: one day less there keeps an aircraft's legs in flying order.
+    order = (
+        dep - pd.to_timedelta(date_line_days(df["ORIGIN_AIRPORT_ID"]), "D").to_numpy()
+    )
 
     work = pd.DataFrame(
         {
             "tail": df["TAIL_NUM"].astype("string").str.strip().str.upper().to_numpy(),
             "dep": dep,
+            "order": order,
             "origin": pd.to_numeric(df["ORIGIN_AIRPORT_ID"]).to_numpy(),
             "dest": pd.to_numeric(df["DEST_AIRPORT_ID"]).to_numpy(),
             "sched_arr": sched_arr,
@@ -68,16 +74,17 @@ def add_previous_leg_features(
         }
     )
     work.loc[work["tail"] == "", "tail"] = pd.NA
-    work = work.sort_values(["tail", "dep"], kind="stable")
+    work = work.sort_values(["tail", "order"], kind="stable")
     prev = work.groupby("tail", sort=False)[
-        ["dep", "dest", "sched_arr", "actual_arr", "arr_delay"]
+        ["order", "dest", "sched_arr", "actual_arr", "arr_delay"]
     ].shift(1)
 
     valid = (
         work["tail"].notna()
         & (prev["dest"] == work["origin"])
-        & (work["dep"] > prev["dep"])
-        & (work["dep"] - prev["dep"] <= pd.Timedelta(hours=max_gap_hours))
+        & prev["sched_arr"].notna()  # NaT: inconsistent schedule, landing unknown
+        & (work["order"] > prev["order"])
+        & (work["order"] - prev["order"] <= pd.Timedelta(hours=max_gap_hours))
     )
     cutoff = work["dep"] - pd.Timedelta(minutes=lead_minutes)
     arrived = valid & prev["actual_arr"].notna() & (prev["actual_arr"] < cutoff)
