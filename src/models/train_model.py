@@ -28,6 +28,7 @@ Uso: python -m src.models.train_model
   SPLIT_DATE=2023-07-01  COMPARE_RANDOM_SPLIT=false  SELECTION_TOLERANCE=0.005
 """
 
+import gc
 import json
 import os
 import tempfile
@@ -429,6 +430,31 @@ def version_tags(
     }
 
 
+def load_refit_data(data_path: Path, project_root: Path):
+    """Dados do retreino (#65): todo o período (treino + teste), amostra REFIT_FRACTION.
+
+    Lidos do disco só depois da seleção e do gate, quando os dados da seleção já
+    foram libertados: assim o retreino com 100% (13M voos) tem a memória para si.
+    Com 100% não há cópias: o alvo sai com pop e o resto já são as features.
+    """
+    df = load_dataset(data_path)
+    n_total = len(df)
+    if REFIT_FRACTION < 1:
+        df = df.sample(frac=REFIT_FRACTION, random_state=RANDOM_STATE)
+    refit_params = {
+        "random_state": RANDOM_STATE,
+        "refit_fraction": REFIT_FRACTION,
+        "n_refit_before_sampling": n_total,
+        "n_refit": len(df),
+        "refit_start_date": df["FL_DATE"].min(),
+        "refit_end_date": df["FL_DATE"].max(),
+        "data_path": str(data_path.relative_to(project_root)),
+    }
+    y = df.pop("DELAY_CLASS")
+    X = df if list(df.columns) == list(input_features) else df[input_features]
+    return X, y, refit_params
+
+
 def resolve_model_names(models_config: dict, requested: list[str]) -> list[str]:
     """Modelos a treinar: os pedidos em TRAIN_MODELS, ou todos se a lista estiver vazia."""
     configured = list(models_config["models"])
@@ -455,18 +481,18 @@ def select_best(rows: list[dict], tolerance: float | None = None) -> dict:
     )
 
 
-def run_promotion_gate(model_version, best_row, candidate_pred, X_test, y_test):
-    """Quality gate Staging -> champion (Issue #70). Devolve a decisão (dict).
+def evaluate_promotion(best_row, candidate_pred, X_test, y_test):
+    """Quality gate Staging -> champion (Issue #70), parte 1: decidir.
 
     Compara o modelo de seleção do candidato com o do champion atual no mesmo
-    teste (src/models/promotion.py). Se o champion não conseguir prever estes
+    teste (src/models/promotion.py). Só precisa dos modelos de seleção, por isso
+    corre ANTES do retreino: o teste e as predições podem depois ser libertados
+    e o retreino tem a memória toda. Se o champion não conseguir prever estes
     dados (ex.: treinado com outras features), compara o test_f1_macro guardado
-    e regista porquê. Promove, arquiva o champion anterior e regista a decisão
-    em promotion/ no run pai e em tags da versão candidata.
+    e regista porquê. Não altera nada: devolve (decision, subgroups, champion).
     """
     client = MlflowClient()
     name = MLFLOW_REGISTERED_MODEL
-    version = str(model_version.version)
     champion = get_champion(name, client)
     labels = unique_labels(y_test, candidate_pred)
     subgroups = None
@@ -500,8 +526,20 @@ def run_promotion_gate(model_version, best_row, candidate_pred, X_test, y_test):
             }
         decision["champion_version"] = str(champion.version)
 
-    decision["candidate_version"] = version
     decision["decided_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return decision, subgroups, champion
+
+
+def apply_promotion(model_version, decision, subgroups, champion):
+    """Quality gate, parte 2: aplicar a decisão à versão registada.
+
+    Promove e arquiva o champion anterior (se for o caso) e regista a decisão em
+    promotion/ no run pai e em tags da versão candidata.
+    """
+    client = MlflowClient()
+    name = MLFLOW_REGISTERED_MODEL
+    version = str(model_version.version)
+    decision["candidate_version"] = version
     status = "promoted" if decision["promote"] else "rejected"
 
     if decision["promote"]:
@@ -668,28 +706,7 @@ def main():
     X_train = X_train.sample(frac=TRAIN_FRACTION, random_state=RANDOM_STATE)
     y_train = y_train.loc[X_train.index]
 
-    # Dados do retreino (#65): todo o período (treino + teste), amostrado com REFIT_FRACTION.
-    # Só no split temporal; o run de comparação aleatória não regista modelos.
-    if not COMPARE_RANDOM_SPLIT:
-        # Com 100% usa o próprio df, para não duplicar 13M linhas em memória
-        refit_df = (
-            df
-            if REFIT_FRACTION == 1
-            else df.sample(frac=REFIT_FRACTION, random_state=RANDOM_STATE)
-        )
-        X_refit = refit_df[input_features]
-        y_refit = refit_df["DELAY_CLASS"]
-        refit_params = {
-            "random_state": RANDOM_STATE,
-            "refit_fraction": REFIT_FRACTION,
-            "n_refit_before_sampling": len(df),
-            "n_refit": len(refit_df),
-            "refit_start_date": refit_df["FL_DATE"].min(),
-            "refit_end_date": refit_df["FL_DATE"].max(),
-            "data_path": str(data_path.relative_to(project_root)),
-        }
-        del refit_df
-
+    # Os dados do retreino só são lidos depois da seleção e do gate (load_refit_data)
     del df, train_df, test_df
     print(
         f"   -> Treino: {len(X_train)} voos ({TRAIN_FRACTION:.0%} de {total_treino}) | Validação: {len(X_test)} voos"
@@ -809,8 +826,21 @@ def main():
             print("Run de comparação aleatória concluído e registado no MLflow.")
             return
 
+        # O gate só precisa dos modelos de seleção: decide-se já e aplica-se depois
+        # do registo, para libertar o teste antes do retreino.
+        print("5. Quality gate: candidato vs champion atual no mesmo teste...")
+        decision, gate_subgroups, champion = evaluate_promotion(
+            best_row, predictions[best_row["run_id"]], X_test, y_test
+        )
+        print(f"   -> {'PROMOVER' if decision['promote'] else 'REJEITAR'}")
+
+        # Libertar tudo o que era da seleção: o retreino com 100% precisa da memória
+        del X_train, y_train, X_test, y_test, predictions
+        gc.collect()
+
+        X_refit, y_refit, refit_params = load_refit_data(data_path, project_root)
         print(
-            f"\n5. A retreinar '{best_row['model']}' com todos os dados "
+            f"\n6. A retreinar '{best_row['model']}' com todos os dados "
             f"({REFIT_FRACTION:.0%} de {refit_params['n_refit_before_sampling']} voos)..."
         )
         refit = refit_and_log_model(
@@ -822,8 +852,10 @@ def main():
             lineage,
         )
         mlflow.set_tag("refit_run_id", refit["run_id"])
+        del X_refit, y_refit
+        gc.collect()
 
-        print("6. A registar o modelo retreinado no Model Registry...")
+        print("7. A registar o modelo retreinado no Model Registry...")
         model_version = mlflow.register_model(
             refit["model_uri"],
             MLFLOW_REGISTERED_MODEL,
@@ -838,18 +870,12 @@ def main():
         )
         set_staging(MLFLOW_REGISTERED_MODEL, model_version.version)
 
-        print("7. Quality gate: candidato vs champion atual no mesmo teste...")
-        decision = run_promotion_gate(
-            model_version,
-            best_row,
-            predictions[best_row["run_id"]],
-            X_test,
-            y_test,
-        )
+        print("8. A aplicar a decisão do quality gate...")
+        decision = apply_promotion(model_version, decision, gate_subgroups, champion)
         is_champion = decision["promote"]
 
         metrics_path = project_root / "outputs" / "metrics.json"
-        print(f"8. A guardar as métricas em: {metrics_path}")
+        print(f"9. A guardar as métricas em: {metrics_path}")
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
         with open(metrics_path, "w") as f:
             json.dump(
