@@ -22,6 +22,9 @@ jobs:
       - name: Libertar espaço antes do build
         run: |
           df -h /
+          # O pré-processamento precisa de ~7.5 GB de RAM e partilha a VM com a
+          # API, o MLflow e a monitorização: exit 137 no passo seguinte = memória.
+          free -h
           docker image prune -af || true
           docker builder prune -af || true
 

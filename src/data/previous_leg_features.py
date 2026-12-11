@@ -99,7 +99,8 @@ def add_previous_leg_features(
         index=work.index,
     ).sort_index()
 
-    out = df.copy()
+    # Shallow copy: the new columns go only to `out`, and `df` is not duplicated.
+    out = df.copy(deep=False)
     for col in PREVIOUS_LEG_FEATURES:
         out[col] = features[col].to_numpy()
     out[PREVIOUS_LEG_STATUS] = out[PREVIOUS_LEG_STATUS].astype("int8")

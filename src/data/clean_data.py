@@ -1,3 +1,4 @@
+import numpy as np
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
@@ -26,15 +27,30 @@ def handle_missing_values(data, keep_missing=()):
     return data.dropna(subset=subset)
 
 
+FILTER_ONLY_COLUMNS = ["CANCELLED", "DIVERTED"]
+
+
 def clean_data(data, config):
-    data = filter_flights(data, config)
+    """filter_flights + handle_missing_values in a single row selection.
+
+    Same result as applying them one after the other, but the full table is
+    copied once instead of once per filter (the training VM ran out of memory).
+    """
+    filters = config.get("filters", {}).get("include", {})
     # Outcomes kept only for the features from other flights (often missing,
     # e.g. LATE_AIRCRAFT_DELAY) must not drop the flight.
-    keep_missing = (
+    keep_missing = set(
         config.get("schema", {}).get("columns", {}).get("remove_after_features", [])
     )
-    data = handle_missing_values(data, keep_missing)
-    return data
+    columns = [c for c in data.columns if c not in FILTER_ONLY_COLUMNS]
+
+    keep = np.ones(len(data), dtype=bool)
+    for column, accepted_values in filters.items():
+        keep &= data[column].isin(accepted_values).to_numpy()
+    for column in columns:
+        if column not in keep_missing:
+            keep &= data[column].notna().to_numpy()
+    return data.loc[keep, columns]
 
 
 def converter_para_texto(df):
