@@ -1,0 +1,76 @@
+{
+  "deployment": {
+    "by_mode": {
+      "live": {
+        "requests": 16,
+        "predictions": 16000,
+        "labelled": 6000,
+        "versions": [
+          "9",
+          "20"
+        ],
+        "first": "2026-12-11T01:32:43.017000+00:00",
+        "last": "2026-12-11T14:02:33.398000+00:00"
+      },
+      "none": {
+        "requests": 11,
+        "predictions": 5207,
+        "labelled": 0,
+        "versions": [
+          "9"
+        ],
+        "first": "2026-12-10T21:47:37.616000+00:00",
+        "last": "2026-12-11T02:36:53.573000+00:00"
+      },
+      "sandbox": {
+        "requests": 107,
+        "predictions": 107000,
+        "labelled": 107000,
+        "versions": [
+          "9",
+          "20"
+        ],
+        "first": "2026-12-10T23:42:38.043000+00:00",
+        "last": "2026-12-11T20:47:33.514000+00:00"
+      },
+      "smoke": {
+        "requests": 16,
+        "predictions": 48,
+        "labelled": 0,
+        "versions": [
+          "20"
+        ],
+        "first": "2026-12-11T06:00:15.534000+00:00",
+        "last": "2026-12-11T21:03:13.178000+00:00"
+      }
+    },
+    "sandbox_requests_per_version": {
+      "20": 88,
+      "9": 19
+    },
+    "sandbox_flights_with_changing_prediction": 0,
+    "labels_without_logged_prediction": {
+      "deliveries": 10,
+      "flights": 10000
+    }
+  },
+  "live_window": {
+    "day": "2024-02-29",
+    "departures": [
+      1335,
+      2050
+    ]
+  },
+  "sandbox_window": {
+    "day": "2024-01-31",
+    "departures": [
+      2045,
+      2359
+    ]
+  },
+  "daily_vs_on_time_share_corr": {
+    "v9": -0.3102600760697348,
+    "v20": -0.6468303216980513,
+    "v30": -0.33283064698185344
+  }
+}
