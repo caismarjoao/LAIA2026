@@ -189,6 +189,36 @@ raw value stays in `outcome_json`) instead of rejecting the whole delivery.
 
 - `GET /health` → `{"status": "ok", "model": {"name", "alias", "version"}}`
 - `GET /features` → features expected by the loaded model
+- `GET /metrics` → Prometheus metrics (text format), described below
+
+## Prometheus metrics (`GET /metrics`)
+
+Defined in [`metrics.py`](metrics.py), for Prometheus to scrape.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `http_requests_total` | counter | `endpoint`, `method`, `status` | Requests answered |
+| `http_request_duration_seconds` | histogram | `endpoint` | Time to answer |
+| `classify_batch_size` | histogram | — | Flights per `/classify` request |
+| `predictions_total` | counter | `category`, `mode` | Predicted classes |
+| `classify_errors_total` | counter | `type` = `validation` (422) / `inference` (500) | Failed `/classify` requests |
+| `labels_deliveries_total` | counter | `status` = `received` / `duplicate` / `rejected` / `failed` / `not_stored`, `mode` | `/labels` deliveries |
+| `labels_received_total` | counter | `category`, `mode` | True classes delivered (a repeated delivery is counted once) |
+| `model_info` | gauge (= 1) | `name`, `alias`, `version` | Model being served |
+| `process_*` | — | — | CPU, memory and open files of the API process (Linux) |
+
+- `endpoint` is the route template (`/classify`, `/labels`, ...); unknown paths
+  are grouped as `unmatched`, and scrapes of `/metrics` are not counted.
+- `mode` is `live`, `sandbox` or `unknown` (no or unrecognised `mode`), so
+  sandbox traffic can be excluded from live dashboards.
+
+Examples (PromQL):
+
+```promql
+sum by (category) (rate(predictions_total{mode="live"}[1h]))                  # predicted class mix
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{endpoint="/classify"}[5m])))
+sum(rate(http_requests_total{endpoint="/classify", status=~"5.."}[5m]))        # server errors
+```
 
 ## Verification
 

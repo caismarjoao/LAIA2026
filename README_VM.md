@@ -188,6 +188,25 @@ print(c.execute('''SELECT p.mode, COUNT(*), AVG(p.prediction = l.label)
 "
 ```
 
+### Relatório de desempenho live (macro-F1)
+
+O `src/monitoring/performance.py` junta predições e labels e calcula o macro-F1 (a métrica do leaderboard), a accuracy e as métricas por classe, sempre comparados com o baseline "sempre `on_time`" calculado nos mesmos voos. Usa só tráfego `live` (o `sandbox` e os pedidos sem `mode` ficam de fora) e abre a base só para leitura, por isso pode correr com a API a funcionar.
+
+```bash
+docker exec flight-delay-inference python -m src.monitoring.performance \
+    --db /app/logs/predictions.db --out /app/logs/reports
+docker cp flight-delay-inference:/app/logs/reports ./reports
+```
+
+| Ficheiro | Conteúdo |
+|---|---|
+| `report.json` | Janela das últimas 24 h que já têm labels (`--window-hours`) e total: nº de predições, cobertura de labels, métricas e baseline |
+| `over_time.csv` | Uma linha por dia (`--freq`), para o gráfico do macro-F1 ao longo do tempo |
+| `by_model_version.csv` | Métricas por versão do modelo |
+| `by_carrier.csv`, `by_origin.csv` | Por companhia e por aeroporto de origem, piores primeiro; só grupos com pelo menos `--min-samples` voos com label (100) |
+
+As labels `live` só chegam no dia seguinte aos voos, por isso a janela termina na última predição que já tem label. Para ver o `sandbox`: `--mode sandbox`.
+
 Para analisar no teu computador, cria primeiro uma cópia consistente. Não copies só o `predictions.db`: os registos mais recentes podem ainda estar no ficheiro `-wal`.
 
 ```bash
