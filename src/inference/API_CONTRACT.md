@@ -54,9 +54,12 @@ both are optional (see [Request id](#request-id)).
 ### Input handling rules
 
 - **Extra fields are ignored**, not rejected. Raw BTS records contain columns the
-  model does not use (`ORIGIN`, `CRS_ARR_TIME`, ...). Only the 12 features in
-  `MODEL_FEATURES` are passed to the model, so post-departure fields such as
-  `DEP_DELAY` or `ARR_DELAY` can never reach it, even if sent.
+  model does not use (`ORIGIN`, `CRS_ARR_TIME`, ...). Only an allowlist reaches
+  the model: the 8 fields of `MODEL_FEATURES` (table above) plus the calendar
+  columns derived from `FL_DATE` that models trained before #51 still expect
+  (`LEGACY_MODEL_FEATURES`). The model then uses exactly its own
+  `feature_names_in_`, so post-departure fields such as `DEP_DELAY` or
+  `ARR_DELAY` can never reach it, even if sent.
 - **Unseen categorical values** (new carrier, airport or tail number) are accepted;
   the encoders handle them (`handle_unknown`).
 - **Missing values** (absent key, `null` or `""`) are imputed by the trained pipeline.
@@ -96,7 +99,8 @@ The API loads the model with alias `champion` from the MLflow Model Registry
 (`MODEL_NAME`, `MODEL_ALIAS`) and refuses to start
 ([`contract.py`](contract.py)) if:
 
-- the model's features differ from `MODEL_FEATURES`;
+- the model's features differ from `MODEL_FEATURES` (or, for a champion trained
+  before #51, from `LEGACY_MODEL_FEATURES`);
 - the model uses post-departure / target fields;
 - the model has a class without a category name.
 
