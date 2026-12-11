@@ -211,13 +211,7 @@ A decisão fica registada no run pai (`promotion/decision.json` com as regras, a
       https://api.github.com/repos/<owner>/<repo>/dispatches -d '{"event_type": "retrain"}'
   ```
 
-No fim, a página do run mostra o resumo: a tabela de comparação (com o baseline), a versão registada e a decisão do gate com os motivos. **Se o gate promoveu a versão nova**, o workflow lança o `cd.yml` com a imagem que já está em produção (`~/flight-delay-inference/current-image.txt`): o código da API não muda, mas a API só carrega o `champion` quando arranca, por isso o deploy reinicia-a com o modelo novo e passa pelo health check e pelo smoke test. Se o gate rejeitou, a API fica como está.
-
-**Rollback:** para voltar a servir uma versão anterior, passa-lhe o alias `champion` (o champion atual fica arquivado e a versão escolhida é desarquivada) e reinicia a API:
-
-```bash
-python -m src.models.promote_model <versao>
-```
+No fim, a página do run mostra o resumo: a tabela de comparação (com o baseline), a versão registada e a decisão do gate com os motivos. A seguir corre o workflow **Deploy Model**, que põe o novo `champion` em produção se o gate o promoveu ([secção 5.2](#52-deploy-de-novos-modelos-e-rollback)). Se o gate rejeitou, a API fica como está.
 
 **Variáveis do treino:**
 
@@ -228,6 +222,30 @@ python -m src.models.promote_model <versao>
 | `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
 
 > **No workflow:** nos **merges** (push na `main`), o `.github/workflows/train.yml` corre em modo rápido: só o HGB, com `TRAIN_FRACTION=0.1` e `REFIT_FRACTION=0.1`, porque cada merge em `src/` volta a treinar. No **treino manual** (**Actions** → **Train** → **Run workflow**) e no retreino pedido por API (`repository_dispatch`), corre o fluxo completo: os 3 modelos com `TRAIN_FRACTION=0.5` e o vencedor retreinado com `REFIT_FRACTION=0.5`. Não uses `REFIT_FRACTION=1.0` na VM: com 13,3M voos o retreino morre sem memória (`exit 137`), porque a matriz pré-processada tem 4 GB em `float64` e o early stopping do HGB copia-a. Em qualquer dos casos, o retreino só corre se o quality gate promover o candidato.
+
+### 5.2. Deploy de novos modelos e rollback
+
+A API só carrega o `champion` quando arranca, por isso uma promoção só chega ao endpoint depois de um restart. O workflow **Deploy Model** ([`.github/workflows/deploy-model.yml`](.github/workflows/deploy-model.yml), script [`deploy/deploy_model.sh`](deploy/deploy_model.sh)) corre na VM no fim de cada treino na `main` e:
+
+1. Compara o `champion` do Model Registry com a versão que a API mostra em `/health`. Se forem iguais, não faz nada.
+2. **Antes de tocar na API**, carrega o modelo novo num contentor temporário (mesma imagem) e prevê alguns voos **como o `/classify`**: faz as mesmas verificações de arranque da API (contrato do modelo e lookup store, se o modelo usar features de outros voos) e junta as features do lookup (#67). O contentor monta o mesmo `~/lookup` (ou `$LOOKUP_DIR`) com o mesmo `LOOKUP_STORE_PATH`. Se falhar, o `champion` volta à versão em produção e a API nem é reiniciada (sem indisponibilidade).
+3. Reinicia a API com a mesma imagem e confirma três coisas: fica saudável, `/health` mostra a versão nova e o smoke test passa (`deploy/smoke_test.py`).
+4. **Rollback automático:** se algum destes passos falhar, o alias `champion` volta à versão anterior, a versão nova fica marcada (`deploy_failed`, `deploy_failed_reason`, `rolled_back_to`) e a API é reiniciada com a versão anterior.
+5. Regista cada tentativa:
+   - na VM: `~/flight-delay-inference/model-deployments.jsonl` (uma linha por tentativa) e `current-model.txt` (a versão em produção);
+   - no Model Registry: tags `deployed_at`, `deployed_image`, `deployed_run` e `deployed_replaced` na versão;
+   - no resumo do workflow e no Discord (secret `DISCORD_WEBHOOK_URL`).
+
+O deploy de código (`cd.yml`) usa o mesmo grupo de concorrência, por isso os dois nunca reiniciam a API ao mesmo tempo. Também regista a versão do modelo em `model-deployments.jsonl` (`status: image_deployed`).
+
+**Rollback manual** para uma versão anterior: **Actions** → **Deploy Model** → **Run workflow**, com `model_version` = a versão pretendida. O workflow passa-lhe o alias `champion` (o champion atual fica arquivado e a versão escolhida é desarquivada) e faz o deploy com as mesmas verificações. Para voltar a uma imagem anterior (código), corre o **CD - Inference Docker** com `image_ref` igual ao conteúdo de `previous-image.txt`.
+
+Na VM, para ver o histórico:
+
+```bash
+cat ~/flight-delay-inference/current-model.txt
+tail -n 5 ~/flight-delay-inference/model-deployments.jsonl
+```
 
 ## 6. Consultar o registo de pedidos e predições
 
