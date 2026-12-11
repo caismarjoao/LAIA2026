@@ -209,8 +209,9 @@ Defined in [`metrics.py`](metrics.py), for Prometheus to scrape.
 
 - `endpoint` is the route template (`/classify`, `/labels`, ...); unknown paths
   are grouped as `unmatched`, and scrapes of `/metrics` are not counted.
-- `mode` is `live`, `sandbox` or `unknown` (no or unrecognised `mode`), so
-  sandbox traffic can be excluded from live dashboards.
+- `mode` is `live`, `sandbox`, `smoke` (the post-deploy smoke test,
+  `deploy/smoke_test.py`) or `unknown` (no or unrecognised `mode`), so sandbox
+  and smoke traffic can be excluded from live dashboards.
 
 Examples (PromQL):
 
