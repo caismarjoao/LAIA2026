@@ -227,7 +227,7 @@ python -m src.models.promote_model <versao>
 | `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
 | `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
 
-> **No workflow (modo rápido, por defeito):** o `.github/workflows/train.yml` só treina o HGB (`TRAIN_MODELS`), seleciona com `TRAIN_FRACTION=0.1` e retreina com `REFIT_FRACTION=0.1`, porque cada merge em `src/` volta a treinar. **Fluxo completo:** comenta `TRAIN_MODELS` no bloco `env` do passo **Treino** e põe `TRAIN_FRACTION=0.5` na linha do `docker run`. Não uses `REFIT_FRACTION=1.0` na VM: com 13,3M voos o retreino morre sem memória (`exit 137`), porque a matriz pré-processada tem 4 GB em `float64` e o early stopping do HGB copia-a.
+> **No workflow:** nos **merges** (push na `main`), o `.github/workflows/train.yml` corre em modo rápido: só o HGB, com `TRAIN_FRACTION=0.1` e `REFIT_FRACTION=0.1`, porque cada merge em `src/` volta a treinar. No **treino manual** (**Actions** → **Train** → **Run workflow**) e no retreino pedido por API (`repository_dispatch`), corre o fluxo completo: os 3 modelos com `TRAIN_FRACTION=0.5` e o vencedor retreinado com `REFIT_FRACTION=0.5`. Não uses `REFIT_FRACTION=1.0` na VM: com 13,3M voos o retreino morre sem memória (`exit 137`), porque a matriz pré-processada tem 4 GB em `float64` e o early stopping do HGB copia-a.
 
 ## 6. Consultar o registo de pedidos e predições
 

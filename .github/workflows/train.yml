@@ -46,17 +46,18 @@ jobs:
             -v /home/admin/data:/app/data \
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
 
-      # MODO RÁPIDO (por defeito, combinado na equipa): só o HGB, seleção com
-      # TRAIN_FRACTION=0.1 e retreino com REFIT_FRACTION=0.1. Cada merge em src/
-      # volta a treinar, por isso o treino tem de ser curto.
-      # Fluxo completo (3 modelos, seleção com 0.5): comentar TRAIN_MODELS e pôr
-      # TRAIN_FRACTION=0.5 na linha do docker run. Com REFIT_FRACTION=1.0 (13,3M
-      # voos) o retreino morre sem memória na VM (exit 137): a matriz pré-processada
-      # tem 4 GB em float64 e o early stopping do HGB copia-a.
+      # Merges (push na main): modo rápido, só o HGB com 10% na seleção e no
+      # retreino, porque cada merge em src/ volta a treinar.
+      # Treino manual (Run workflow) e retreino por API (repository_dispatch):
+      # fluxo completo, os 3 modelos com seleção a 50% e o vencedor retreinado com
+      # 50% de todos os dados. Com 100% (13,3M voos) o retreino morre sem memória
+      # na VM (exit 137): a matriz pré-processada tem 4 GB em float64 e o early
+      # stopping do HGB copia-a.
       - name: Treino
         env:
-          TRAIN_MODELS: hist_gradient_boosting
-          REFIT_FRACTION: "0.1"
+          TRAIN_MODELS: ${{ github.event_name == 'push' && 'hist_gradient_boosting' || '' }}
+          TRAIN_FRACTION: ${{ github.event_name == 'push' && '0.1' || '0.5' }}
+          REFIT_FRACTION: ${{ github.event_name == 'push' && '0.1' || '0.5' }}
         run: |
           mkdir -p outputs
           # "-e VAR" sem valor só passa a variável se estiver definida acima;
@@ -68,7 +69,7 @@ jobs:
             -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
-            -e TRAIN_FRACTION=0.1 \
+            -e TRAIN_FRACTION \
             -e TRAIN_MODELS \
             -e REFIT_FRACTION \
             flight-train:${{ github.sha }} python -m src.models.train_model
