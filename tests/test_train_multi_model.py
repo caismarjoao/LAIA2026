@@ -553,6 +553,22 @@ def test_gate_falls_back_to_stored_metric_when_champion_cannot_predict(gated):
     assert (str(champion.version), str(staging.version)) == ("3", "4")
 
 
+def test_refit_runs_only_when_the_gate_promotes(gated):
+    versions = gated["versions"]
+    # Promovidos (v1, v3): retreino feito; rejeitados (v2, v4): saltado, e a
+    # versão é o modelo de seleção
+    assert [versions[v].tags["refit"] for v in ("1", "2", "3", "4")] == [
+        "done",
+        "skipped_rejected",
+        "done",
+        "skipped_rejected",
+    ]
+    v2 = versions["2"]
+    assert v2.tags["refit_run_id"] == "none"
+    assert v2.run_id == v2.tags["selection_run_id"]
+    assert versions["1"].run_id == versions["1"].tags["refit_run_id"]
+
+
 def test_gate_decision_is_tagged_on_every_parent_run(gated):
     parents = gated["parents"]
     assert list(parents["tags.promotion_decision"]) == [

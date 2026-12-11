@@ -2,3 +2,6 @@
 fastapi==0.120.0
 uvicorn[standard]==0.38.0
 prometheus-client==0.26.0
+# Lookup store (Parquet) for the features from other flights (#61, #67); same
+# version as requirements-training.txt, which builds the store.
+pyarrow==21.0.0

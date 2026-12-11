@@ -16,8 +16,8 @@ The store only has the flights kept by the training cleaning (not cancelled or
 diverted), so a flight inside the download's dates that is not found was most
 likely cancelled or diverted.
 
-CLI (on the VM: the image has the code, the log and, once copied, the store):
-  python -m src.inference.eval_flights --db /app/logs/predictions.db --store /app/lookup
+CLI (on the VM: the image has the code and the log; the Train workflow builds the store):
+  python -m src.inference.eval_flights --db /app/logs/predictions.db --store /app/lookup/store
 """
 
 import argparse

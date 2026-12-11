@@ -10,6 +10,8 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      # Parâmetros das features, do lookup e dos modelos (#67)
+      - "configs/**"
       - "requirements-*.txt"
       # Lint tools only (CI job "Lint and Security", #49): no retraining.
       - "!requirements-lint.txt"
@@ -48,14 +50,33 @@ jobs:
             -v /home/admin/data:/app/data \
             flight-train:${{ github.sha }} python -m src.data.preprocessing_pipeline
 
-      # Fluxo completo: os 3 modelos de configs/models.yaml comparados com
-      # TRAIN_FRACTION e o vencedor retreinado com 100% dos dados (treino + teste).
-      # MODO RÁPIDO (só o HGB e retreino com 10%, para treinos curtos): descomentar
-      # as três linhas seguintes.
+      # Lookup store da API (#61, #67): as features de outros voos são calculadas
+      # na inferência a partir do download BTS (data/raw/bts/2024..2026), com o
+      # mesmo código e a mesma config deste commit. Só reconstrói se os ficheiros
+      # ou os parâmetros mudaram (~1-2 min; senão ~segundos). A API lê
+      # ~/lookup/store; sem dados na janela, o pipeline do modelo imputa a
+      # mediana do treino, como no treino (não há fallback.json).
+      - name: Lookup store
+        run: |
+          mkdir -p /home/admin/lookup
+          docker run --rm \
+            -v /home/admin/data:/app/data:ro \
+            -v /home/admin/lookup:/app/lookup \
+            flight-train:${{ github.sha }} python -m src.inference.lookup refresh \
+              --raw /app/data/raw/bts --out /app/lookup/store
+
+      # Merges (push na main): modo rápido, só o HGB com 10% na seleção e no
+      # retreino, porque cada merge em src/ volta a treinar.
+      # Treino manual (Run workflow) e retreino por API (repository_dispatch):
+      # fluxo completo, os 3 modelos com seleção a 50% e o vencedor retreinado com
+      # 50% de todos os dados. Com 100% (13,3M voos) o retreino morre sem memória
+      # na VM (exit 137): a matriz pré-processada tem 4 GB em float64 e o early
+      # stopping do HGB copia-a.
       - name: Treino
-        # env:
-        #   TRAIN_MODELS: hist_gradient_boosting
-        #   REFIT_FRACTION: "0.1"
+        env:
+          TRAIN_MODELS: ${{ github.event_name == 'push' && 'hist_gradient_boosting' || '' }}
+          TRAIN_FRACTION: ${{ github.event_name == 'push' && '0.1' || '0.5' }}
+          REFIT_FRACTION: ${{ github.event_name == 'push' && '0.1' || '0.5' }}
         run: |
           mkdir -p outputs
           # "-e VAR" sem valor só passa a variável se estiver definida acima;
@@ -67,7 +88,7 @@ jobs:
             -e MLFLOW_TRACKING_USERNAME=${{ secrets.MLFLOW_TRACKING_USERNAME }} \
             -e MLFLOW_TRACKING_PASSWORD=${{ secrets.MLFLOW_TRACKING_PASSWORD }} \
             -e GITHUB_SHA=${{ github.sha }} \
-            -e TRAIN_FRACTION=0.5 \
+            -e TRAIN_FRACTION \
             -e TRAIN_MODELS \
             -e REFIT_FRACTION \
             flight-train:${{ github.sha }} python -m src.models.train_model

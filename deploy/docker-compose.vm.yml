@@ -29,15 +29,18 @@ services:
       PREDICTION_LOG_PATH: /app/logs/predictions.db
       PREDICTION_LOG_RETENTION_DAYS: "180"
 
-      # Previous-flight lookup store (#61); ignored while the folder is empty.
-      LOOKUP_STORE_PATH: /app/lookup
+      # Lookup store for the features from other flights (#61, #67), built and
+      # kept up to date by the Train workflow in ~/lookup/store. Only opened if
+      # the model uses those features; then the API does not start without it.
+      LOOKUP_STORE_PATH: /app/lookup/store
 
     # Named volume: survives --force-recreate on every deploy.
     # Only "docker compose down -v" or "docker volume rm" delete it.
     volumes:
       - prediction_logs:/app/logs
-      # Lookup store built with `python -m src.inference.lookup build`, read-only.
-      - ${LOOKUP_STORE_DIR:-${HOME}/lookup-store}:/app/lookup:ro
+      # The parent folder, not the store itself: a rebuild swaps store/ inside it
+      # (two renames), and a bind mount of store/ would keep the deleted folder.
+      - ${LOOKUP_DIR:-${HOME}/lookup}:/app/lookup:ro
 
     healthcheck:
       test:

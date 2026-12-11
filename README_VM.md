@@ -154,7 +154,7 @@ Sucesso! O teu pipeline está pronto para Produção.
 Cada treino (`python -m src.models.train_model`, também corrido pelo workflow **Train** em cada push para a `main`) faz:
 
 1. **Seleção:** treina os modelos de `configs/models.yaml` (ou só os de `TRAIN_MODELS`) numa amostra `TRAIN_FRACTION` do período de treino (< 2023-07-01) e avalia-os no teste (>= 2023-07-01). Ganha o melhor `test_f1_macro`; em empate técnico (diferença <= 0.005) ganha o mais leve.
-2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção.
+2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção. O retreino só corre se o quality gate promover o candidato; se o rejeitar, é saltado e regista-se o modelo de seleção (tag `refit=skipped_rejected`), para não gastar memória num modelo que não vai para produção.
 3. **Registo:** o modelo retreinado é registado como uma nova versão de `flight-delay-classifier`.
 
 Em cada treino é também avaliado, no mesmo teste, o **baseline "sempre `on_time`"** (run `baseline_always_on_time`, `stage=baseline`). Serve só de referência: aparece na `comparison/models.csv` com `selected=False`, mas nunca é escolhido nem registado. Prevê sempre a classe maioritária, por isso tem accuracy alta (~70%) mas macro-F1 baixo (~0.29); um modelo só acrescenta valor se o superar.
@@ -221,7 +221,7 @@ No fim, a página do run mostra o resumo: a tabela de comparação (com o baseli
 | `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
 | `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
 
-> **Modo rápido:** o `.github/workflows/train.yml` corre o fluxo completo (os 3 modelos comparados com `TRAIN_FRACTION=0.5` e o vencedor retreinado com 100% dos dados). Para treinos curtos (só o HGB e retreino com 10%), descomenta o bloco `env` (`TRAIN_MODELS` e `REFIT_FRACTION`) do passo **Treino**.
+> **No workflow:** nos **merges** (push na `main`), o `.github/workflows/train.yml` corre em modo rápido: só o HGB, com `TRAIN_FRACTION=0.1` e `REFIT_FRACTION=0.1`, porque cada merge em `src/` volta a treinar. No **treino manual** (**Actions** → **Train** → **Run workflow**) e no retreino pedido por API (`repository_dispatch`), corre o fluxo completo: os 3 modelos com `TRAIN_FRACTION=0.5` e o vencedor retreinado com `REFIT_FRACTION=0.5`. Não uses `REFIT_FRACTION=1.0` na VM: com 13,3M voos o retreino morre sem memória (`exit 137`), porque a matriz pré-processada tem 4 GB em `float64` e o early stopping do HGB copia-a. Em qualquer dos casos, o retreino só corre se o quality gate promover o candidato.
 
 ### 5.2. Deploy de novos modelos e rollback
 
@@ -489,35 +489,43 @@ docker exec flight-delay-inference python -m src.monitoring.alert_demo errors --
 
 Para o relatório, tira screenshots de três sítios: o dashboard **Flight Delay - Alerts** (o alerta "pending" e depois "firing"), a mensagem no Discord e a mensagem "RESOLVED". O Alertmanager pode ser aberto com o túnel SSH (`-L 9093:127.0.0.1:9093`) em <http://localhost:9093>, onde também se pode silenciar um alerta durante uma manutenção.
 
-## 9. Lookup de voos anteriores (#61)
+## 9. Lookup de voos anteriores (#61, #67)
 
-As features que usam outros voos (voo anterior do avião #55, chegadas e partidas recentes na origem #54) são calculadas, na inferência, a partir do download BTS guardado num *store* de Parquet (`src/inference/lookup.py`). Aplica as **mesmas funções do treino**, com o mesmo `lead_minutes` e as mesmas janelas (ficam no `manifest.json` do store), e só usa resultados conhecidos antes de `CRS_DEP_TIME - lead_minutes`. Os voos do próprio pedido são sempre retirados do histórico (`FL_DATE`, companhia, nº de voo, origem e hora). Se não houver dados (data fora do download, aeroporto ou avião desconhecidos), nunca falha: contagens e `PREV_LEG_STATUS` ficam a 0 e as restantes features levam a média do treino (`fallback.json`) ou ficam em falta, para o pipeline imputar.
+As features que usam outros voos (voo anterior do avião #55, chegadas e partidas recentes na origem #54) são calculadas pela API, em cada `/classify`, a partir do download BTS guardado num *store* de Parquet (`src/inference/lookup.py`). Aplica as **mesmas funções do treino**, com o mesmo `lead_minutes` e as mesmas janelas (ficam no `manifest.json` do store), e só usa resultados conhecidos antes de `CRS_DEP_TIME - lead_minutes`, nunca o do próprio voo. Sem dados na janela, as contagens e `PREV_LEG_STATUS` ficam a 0 e as restantes features ficam em falta, e o pipeline do modelo imputa-as como no treino. Detalhes e prova de que dá os mesmos valores que o treino em 18 000 voos reais: [`docs/features.md`](docs/features.md#inferência-com-o-lookup-issue-67).
 
-Regra do histórico (`lookup.history` no `bts_flights_config.yaml`, ou `LOOKUP_HISTORY` no contentor), decidida no #89 (ver [`docs/features.md`](docs/features.md#voos-do-leaderboard-no-download-e-regra-do-lookup-issue-89)):
+A API só abre o store se o modelo servido usar estas features; nesse caso, **sem store não arranca** (o deploy faz rollback). `GET /health` mostra o estado em `lookup` (`null` se o modelo não as usa).
+
+**Tudo automático, sem passos manuais:**
+
+| O quê | Onde | Quem trata |
+|---|---|---|
+| Download BTS 2024–2026 | `~/data/raw/bts/2024..2026` | copiado uma vez (o download é fixo) |
+| Store | `~/lookup/store`, montado em `/app/lookup` só de leitura (`LOOKUP_STORE_PATH=/app/lookup/store`) | passo **Lookup store** do workflow Train: `python -m src.inference.lookup refresh`, só reconstrói se os ficheiros ou os parâmetros mudaram (~1–2 min; senão ~segundos) |
+| Regra e parâmetros | `lookup` e `prediction.lead_minutes` em `configs/datasets/bts_flights_config.yaml` | mudar a config dispara o Train, que reconstrói o store |
+
+Monta-se a pasta-mãe (`~/lookup`, ou `$LOOKUP_DIR`) e não o store: uma reconstrução troca `store/` lá dentro com dois `rename`, e um bind mount direto ficaria preso à pasta antiga. A antiga `~/lookup-store` deixou de ser usada e pode ser apagada.
+
+Regra do histórico (`lookup.history`, ou `LOOKUP_HISTORY` no contentor):
 
 | Valor | O que usa |
 |---|---|
-| `previous_days` (por defeito) | Só resultados de dias **antes** de `FL_DATE`. Seguro também para o sandbox, cujos voos (janeiro de 2024) estão no download |
-| `same_day` | Os dias `FL_DATE-1` e `FL_DATE`, só com resultados anteriores ao corte, como as features do treino. Só para voos fora do download |
+| `same_day` (em uso) | Os voos antes do corte, no próprio dia e no anterior, como as features do treino. Os voos do leaderboard estão no download; o professor autorizou, na defesa, usar os voos anteriores ao voo a prever (#89) |
+| `previous_days` | Só resultados de dias **antes** de `FL_DATE` (as features ficam quase vazias) |
 
-Para verificar se os voos que o leaderboard enviou estão no download: `docker exec flight-delay-inference python -m src.inference.eval_flights --db /app/logs/predictions.db --store /app/lookup`.
-
-Construir o store (num PC com `data/raw/bts/2024..2026` no formato PREZIP; um mês de cada vez, por isso usa pouca memória) e copiá-lo para a VM:
+Verificações úteis na VM:
 
 ```bash
-python -m src.inference.lookup build --raw data/raw/bts --out data/lookup
-# médias do treino para as janelas sem dados (Parquet processado com as features ligadas):
-python -m src.inference.lookup fallback --store data/lookup --training data/processed/bts.parquet
-rsync -a data/lookup/ admin@10.17.0.220:~/lookup-store/
+curl -s http://127.0.0.1:8080/health                     # "lookup": regra e datas do store
+cat ~/lookup/store/manifest.json                          # como e quando foi construído
+# voos que o leaderboard enviou: estão no download?
+docker exec flight-delay-inference python -m src.inference.eval_flights --db /app/logs/predictions.db --store /app/lookup/store
+# latência e memória para 1000 voos
+docker exec flight-delay-inference python -m src.inference.lookup benchmark --store /app/lookup/store --batch 1000
 ```
 
-O `deploy/docker-compose.vm.yml` monta `~/lookup-store` (ou `$LOOKUP_STORE_DIR`) em `/app/lookup`, só de leitura, e define `LOOKUP_STORE_PATH`. Enquanto a pasta estiver vazia, o lookup fica desligado. Latência e memória para 1000 voos, na VM:
+Num PC, o mesmo comando do Train: `python -m src.inference.lookup refresh --raw data/raw/bts --out data/lookup`.
 
-```bash
-docker exec flight-delay-inference python -m src.inference.lookup benchmark --store /app/lookup --batch 1000
-```
-
-Com o download real (2024-01 a 2026-09: 19,0M voos depois da limpeza, 1004 dias, 240 MB; o `build` demora ~40 s e usa ~1,6 GB), um lote de 1000 voos de dois dias seguidos demora ~160 ms (mediana, p95 ~165 ms, pandas 2.3.3) e o processo chega a ~400 MB. O custo depende do número de **dias** do lote, não do número de voos: um lote espalhado por 25 dias diferentes lê ~1M de linhas e demora ~2,5 s.
+Com o download real (2024-01 a 2026-09: 19,0M voos depois da limpeza, 1004 dias, 240 MB; a construção usa ~1,6 GB), um lote de 1000 voos de dois dias seguidos demora ~160 ms (mediana, p95 ~165 ms, pandas 2.3.3) e o processo chega a ~400 MB. O custo depende do número de **dias** do lote, não do número de voos: um lote espalhado por 25 dias diferentes lê ~1M de linhas e demora ~2,5 s.
 
 ## Problemas comuns
 
