@@ -1,0 +1,104 @@
+name: Deploy Model
+
+# Issue #74: puts the champion model (promoted by the training quality gate,
+# #70) in production. The API loads the champion when it starts, so a promotion
+# only reaches the endpoint after this restart. The code itself is deployed by
+# cd.yml; both use the same concurrency group, so they never overlap.
+
+on:
+  # After every training run on main: deploys only if the champion changed.
+  workflow_run:
+    workflows: ["Train"]
+    types: [completed]
+    branches: [main]
+
+  # Manual: redeploy, or promote a given version first (e.g. a rollback).
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "Promote this Model Registry version to champion first (empty = keep the champion)"
+        required: false
+        default: ""
+      force:
+        description: "Restart the API even if it already serves the champion"
+        type: boolean
+        default: false
+
+jobs:
+  deploy-model:
+    name: Deploy Champion Model to VM
+
+    if: >-
+      ${{
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      }}
+
+    runs-on: [self-hosted, linux, mlflow-vm]
+    environment: production
+
+    concurrency:
+      group: inference-production
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      packages: read
+
+    env:
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      # Only needed if the deployed image is no longer on the VM (docker pull).
+      - name: Log in to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG="$(mktemp -d)"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          export DOCKER_CONFIG
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin > /dev/null
+
+      - name: Promote Requested Version
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.model_version != '' }}
+        shell: bash
+        env:
+          MODEL_VERSION: ${{ inputs.model_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MODEL_VERSION" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: model_version must be a number"
+            exit 1
+          fi
+          IMAGE="$(< "$HOME/flight-delay-inference/current-image.txt")"
+          docker run --rm -i --network host \
+            -e MLFLOW_TRACKING_URI=http://127.0.0.1:5000 \
+            -e MLFLOW_TRACKING_USERNAME -e MLFLOW_TRACKING_PASSWORD \
+            "$IMAGE" python - promote "$MODEL_VERSION" < deploy/model_registry.py
+
+      - name: Deploy Champion
+        shell: bash
+        env:
+          FORCE: ${{ inputs.force || false }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: bash deploy/deploy_model.sh
+
+      - name: Log out of GHCR
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${DOCKER_CONFIG:-}" ]]; then
+            rm -rf -- "$DOCKER_CONFIG"
+          fi
