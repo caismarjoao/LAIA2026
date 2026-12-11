@@ -23,9 +23,11 @@ Rules:
   and never the flight itself: its own row is removed from the history by
   (FL_DATE, carrier, flight number, ORIGIN, CRS_DEP_TIME), which matters when the
   flight is part of the download (Issue #89).
-- history="same_day" (as in training) uses the days FL_DATE-1 and FL_DATE;
-  history="previous_days" only uses outcomes dated before FL_DATE (the strict
-  rule of #89 for flights that are in the download).
+- history="previous_days" (default, decision of #89) only uses outcomes dated
+  before FL_DATE: the sandbox flights (January 2024) are in the download, and
+  the other flights of their day are evaluation flights too.
+  history="same_day" uses the days FL_DATE-1 and FL_DATE, as the training
+  features do; only safe for flights outside the download (src/inference/eval_flights.py).
 - No data (date outside the download, unknown airport or tail number, missing
   fields) never fails: counts and PREV_LEG_STATUS are 0, the other features are
   filled with the training means from fallback.json (or NaN, which the model
@@ -151,7 +153,7 @@ class FlightLookup:
         *,
         lead_minutes: int,
         params: dict[str, dict],
-        history: str = "same_day",
+        history: str = "previous_days",
         fallback: dict[str, float] | None = None,
     ):
         if history not in HISTORIES:
@@ -188,7 +190,7 @@ class FlightLookup:
             store,
             lead_minutes=manifest["lead_minutes"],
             params=manifest["params"],
-            history=history or manifest.get("history", "same_day"),
+            history=history or manifest.get("history", "previous_days"),
             fallback=fallback,
         )
 
@@ -324,7 +326,7 @@ def lookup_settings(config: dict) -> dict:
         "lead_minutes": lead,
         "params": params,
         "years": lookup.get("years", DEFAULT_LOOKUP_YEARS),
-        "history": lookup.get("history", "same_day"),
+        "history": lookup.get("history", "previous_days"),
     }
 
 

@@ -155,3 +155,29 @@ Impacto nos dados de 2022–2023:
 - na maior parte o código antigo **perdia** informação: 1 763 voos passam a ter voo anterior (estado 0 → 1);
 - o leak não chegou a acontecer nestes dados, porque os horários da United não põem partidas de GUM na janela e o limite de 24 h descartava esses voos;
 - teria acontecido com outros horários, ou no lookup sobre 2024–2026.
+
+## Voos do leaderboard no download e regra do lookup (Issue #89)
+
+As regras do leaderboard proíbem consultar os resultados reais dos voos avaliados, e o código de inferência pode ser inspecionado na defesa. As features de outros voos leem resultados reais do download BTS, por isso é preciso saber se os voos que o leaderboard envia estão nesse download.
+
+### Evidência
+
+| Tráfego | Datas dos voos | No download (2024-01-01 → 2026-09-30)? | Fonte |
+|---|---|---|---|
+| `sandbox` | amostra fixa de **janeiro de 2024**, repetida a cada 5 min | **Sim**: os mesmos voos estão nos ficheiros de 2024 | página do leaderboard e #94 |
+| `live` | voos **atuais**: as labels chegam "no dia a seguir à data do último voo do pedido" | **Não**: são posteriores ao último mês publicado (setembro de 2026) | página do leaderboard e [`API_CONTRACT.md`](../src/inference/API_CONTRACT.md) |
+
+A verificação com os pedidos realmente registados faz-se com `src/inference/eval_flights.py`, que procura cada voo registado (por modo) no store do lookup pela chave `(FL_DATE, companhia, nº de voo, ORIGIN, CRS_DEP_TIME)`. Na VM, com o store copiado:
+
+```bash
+docker exec flight-delay-inference python -m src.inference.eval_flights \
+  --db /app/logs/predictions.db --store /app/lookup --out /app/logs/eval_flights.json
+```
+
+Numa simulação com o store real (5000 voos de janeiro de 2024 como `sandbox`, 1000 voos de 10/12/2026 como `live`), o script encontra **100%** dos voos do sandbox no download e **0%** dos `live`.
+
+### Decisão
+
+1. **O lookup usa `history: previous_days` por defeito**: só resultados de dias **anteriores** a `FL_DATE`. É seguro em qualquer modo. No sandbox, os outros voos do mesmo dia também são voos de avaliação. Os voos do próprio pedido são sempre retirados do histórico.
+2. **O modelo de produção não usa as features de outros voos (#54, #55).** Para os voos `live`, o download não tem nenhum voo do mesmo dia: o lookup devolveria só o fallback (médias de 2022–23 e contagens a 0). No treino, essas features vêm de janelas do **próprio dia** (96% dos voos têm voo anterior). Servir o modelo com valores que nunca viu no treino seria um desvio treino/inferência garantido. Assim, a regra é a mesma no treino e na inferência: as features não entram em nenhum dos dois.
+3. **Para as usar no futuro**, teriam de ser features de **dias anteriores** (por exemplo, o atraso médio de ontem no aeroporto de origem), calculadas da mesma forma no treino (a partir do download) e na inferência (a partir dos resultados `live` que chegam ao `/labels` no dia seguinte). O lookup já suporta esta regra (`previous_days`).
