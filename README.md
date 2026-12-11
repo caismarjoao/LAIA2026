@@ -223,7 +223,7 @@ O workflow **Train** ([`train.yml`](.github/workflows/train.yml)) corre no runne
 | Gatilho | Modo |
 |---|---|
 | Push na `main` que muda `src/`, `configs/`, `requirements-*.txt` ou o Dockerfile de treino | Rápido: só o HGB, com 10% dos dados |
-| **Actions** → **Train** → **Run workflow** | Completo: os 3 modelos, com 50% na seleção e no retreino |
+| **Actions** → **Train** → **Run workflow** | Completo: os 3 modelos comparados com 10% dos dados e o vencedor retreinado com 100% |
 | `repository_dispatch` com `event_type: retrain` (por exemplo, depois de um alerta de drift) | Completo |
 
 O resumo do run mostra a tabela de comparação e a decisão do quality gate. Os resultados ficam no MLflow em <http://10.17.0.220:5000>, nos experiments `flight_delay_training_lookup` e no modelo `flight-delay-classifier`. A navegação no MLflow está no [README_VM.md, secção 5](README_VM.md#5-ver-os-resultados-no-dashboard).
