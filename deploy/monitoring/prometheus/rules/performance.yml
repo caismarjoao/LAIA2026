@@ -1,0 +1,44 @@
+# Alertas de desempenho do modelo em tráfego live (Issue #77).
+# Métricas de src/monitoring/performance_job.py, servidas pelo exportador (9108).
+# "Última ronda" = 24 h de predições até à predição mais recente com label; só
+# se avalia com pelo menos 500 voos com label, para o ruído não gerar alertas.
+# As quedas de desempenho são o principal sinal para retreinar (action: retrain).
+groups:
+  - name: flight-delay-model-performance
+    rules:
+      - alert: LiveMacroF1BelowBaseline
+        expr: |
+          flight_delay_perf_macro_f1{mode="live", scope="window"}
+            < flight_delay_perf_baseline_macro_f1{mode="live", scope="window"}
+          and flight_delay_perf_labelled_flights{mode="live", scope="window"} >= 500
+        for: 30m
+        labels:
+          severity: critical
+          category: performance
+          action: retrain
+        annotations:
+          summary: "Macro-F1 live ({{ $value | printf \"%.3f\" }}) abaixo da baseline 'sempre on_time'"
+          description: "O modelo está pior do que não fazer nada na última ronda. Ver o dashboard Model Performance & Drift."
+
+      - alert: LiveMacroF1Drop
+        expr: |
+          flight_delay_perf_macro_f1{mode="live", scope="window"}
+            < avg_over_time(flight_delay_perf_macro_f1{mode="live", scope="window"}[7d]) - 0.05
+          and flight_delay_perf_labelled_flights{mode="live", scope="window"} >= 500
+        for: 1h
+        labels:
+          severity: warning
+          category: performance
+          action: retrain
+        annotations:
+          summary: "Macro-F1 live ({{ $value | printf \"%.3f\" }}) caiu mais de 0.05 face à média dos últimos 7 dias"
+
+      - alert: LiveLabelsStale
+        expr: time() - flight_delay_perf_window_end_timestamp_seconds{mode="live"} > 3 * 86400
+        for: 1h
+        labels:
+          severity: warning
+          category: performance
+        annotations:
+          summary: "Sem labels live novas há {{ $value | humanizeDuration }}"
+          description: "As labels chegam no dia seguinte aos voos; sem elas o desempenho não é medido. Ver labels_deliveries_total."

@@ -125,7 +125,8 @@ def add_origin_delay_features(
         worst[departures] = _range_max(delays, lo, hi)
         count[departures] = n
 
-    out = df.copy()
+    # Shallow copy: the new columns go only to `out`, and `df` is not duplicated.
+    out = df.copy(deep=False)
     out["ORIGIN_ARR_COUNT"] = count
     out["ORIGIN_ARR_DELAY_MEAN"] = mean
     out["ORIGIN_ARR_DELAY_MAX"] = worst
@@ -189,7 +190,8 @@ def add_origin_departure_features(
         )
         count[flights] = n
 
-    out = df.copy()
+    # Shallow copy: the new columns go only to `out`, and `df` is not duplicated.
+    out = df.copy(deep=False)
     out["ORIGIN_DEP_COUNT"] = count
     out["ORIGIN_DEP_DELAY_MEAN"] = mean
     out["ORIGIN_DEP_DELAY_MAX"] = worst

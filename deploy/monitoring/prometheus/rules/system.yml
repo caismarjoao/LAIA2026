@@ -1,0 +1,80 @@
+# Alertas de saúde do sistema (Issue #77): API, entregas de labels e monitorização.
+# Métricas da API em src/inference/metrics.py; "up" é do próprio Prometheus.
+# As razões só existem com tráfego: sem pedidos não há taxa de erros (nem alerta).
+groups:
+  - name: flight-delay-system
+    rules:
+      - alert: InferenceApiDown
+        expr: up{job="inference"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          category: system
+        annotations:
+          summary: "A API de inferência não responde em 127.0.0.1:8080/metrics"
+          description: "O leaderboard conta pedidos falhados. Ver docker ps e docker logs flight-delay-inference."
+
+      - alert: ClassifyServerErrors
+        expr: |
+          sum(rate(http_requests_total{endpoint="/classify", status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{endpoint="/classify"}[5m])) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+          category: system
+        annotations:
+          summary: "/classify com {{ $value | humanizePercentage }} de respostas 5xx (limiar 1%)"
+          description: "Erros do modelo ou do servidor; ver classify_errors_total{type=\"inference\"} e os logs da API."
+
+      - alert: ClassifyErrorRateHigh
+        expr: |
+          sum(rate(http_requests_total{endpoint="/classify", status=~"4..|5.."}[5m]))
+            / sum(rate(http_requests_total{endpoint="/classify"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          category: system
+        annotations:
+          summary: "/classify com {{ $value | humanizePercentage }} de respostas 4xx/5xx (limiar 5%)"
+          description: "Muitos 422 indicam pedidos fora do contrato da API (features em falta ou inválidas)."
+
+      - alert: ClassifyLatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{endpoint="/classify"}[5m]))
+          ) > 5
+        for: 10m
+        labels:
+          severity: warning
+          category: system
+        annotations:
+          summary: "Latência p95 de /classify em {{ $value | humanizeDuration }} (limiar 5 s)"
+
+      - alert: LabelDeliveriesFailing
+        expr: sum(increase(labels_deliveries_total{status="failed"}[15m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+          category: system
+        annotations:
+          summary: "Entregas de /labels a falhar (503): o leaderboard só tenta 5 vezes"
+          description: "Labels perdidas deixam de contar para o macro-F1 live. Ver os logs da API (base de dados)."
+
+      - alert: MonitoringExporterDown
+        expr: up{job="monitoring-exporter"} == 0
+        for: 10m
+        labels:
+          severity: warning
+          category: monitoring
+        annotations:
+          summary: "O exportador de desempenho e drift não responde em 127.0.0.1:9108"
+          description: "Sem ele os alertas de modelo ficam cegos. Ver docker logs flight-delay-monitoring-exporter."
+
+      - alert: PerformanceJobFailing
+        expr: flight_delay_perf_last_run_success == 0
+        for: 30m
+        labels:
+          severity: warning
+          category: monitoring
+        annotations:
+          summary: "O cálculo do macro-F1 live falhou nas últimas execuções"

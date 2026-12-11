@@ -1,0 +1,14 @@
+# Alertmanager datasource (issue #77): Grafana's Alerting pages show the alerts
+# and silences of the Alertmanager that notifies Discord. Loopback only.
+apiVersion: 1
+
+datasources:
+  - name: Alertmanager
+    uid: alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://127.0.0.1:9093
+    editable: false
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false

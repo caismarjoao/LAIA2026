@@ -1,0 +1,44 @@
+# Alertmanager (issue #77): groups the alerts from Prometheus and sends them to
+# Discord. The webhook URL is a secret: the deploy writes the GitHub secret
+# DISCORD_WEBHOOK_URL to a file outside the repository, mounted read-only at
+# /etc/alertmanager-secrets (see deploy/deploy_vm.sh and docker-compose.vm.yml).
+
+route:
+  receiver: discord
+  # One message per alert type and severity, not one per feature or airport.
+  group_by: [alertname, severity]
+  # Wait for related alerts before the first message, then batch the changes.
+  group_wait: 30s
+  group_interval: 5m
+  # Reminders while an alert keeps firing (avoids alert fatigue).
+  repeat_interval: 12h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: discord
+      repeat_interval: 4h
+
+receivers:
+  - name: discord
+    discord_configs:
+      - webhook_url_file: /etc/alertmanager-secrets/discord_webhook_url
+        send_resolved: true
+        username: Flight Delay Alerts
+
+inhibit_rules:
+  # API down: the other alerts are consequences, notify only the cause.
+  - source_matchers: [alertname="InferenceApiDown"]
+    target_matchers: [alertname!="InferenceApiDown"]
+  # Exporter down: its jobs' alerts would only repeat it.
+  - source_matchers: [alertname="MonitoringExporterDown"]
+    target_matchers: [category="monitoring", alertname!="MonitoringExporterDown"]
+  # A critical alert hides the warning of the same thing.
+  - source_matchers: [alertname="InputDriftAlert"]
+    target_matchers: [alertname="InputDriftWarn"]
+    equal: [feature]
+  - source_matchers: [alertname="SubgroupDegradationAlert"]
+    target_matchers: [alertname="SubgroupDegradationWarn"]
+    equal: [kind, group]
+  - source_matchers: [alertname="ClassifyServerErrors"]
+    target_matchers: [alertname="ClassifyErrorRateHigh"]
+  - source_matchers: [alertname="LiveMacroF1BelowBaseline"]
+    target_matchers: [alertname="LiveMacroF1Drop"]
