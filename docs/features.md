@@ -1,5 +1,7 @@
 # Features
 
+**Dados de entrada (#57):** o pré-processamento lê só as pastas de `dataset.years` (2022–2023; 2024+ é a fonte do lookup, #61) e só as colunas de `source.columns` em [`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml), que traduz os nomes dos ficheiros PREZIP do BTS (`FlightDate`, `Reporting_Airline`, ...) para os nomes usados no pipeline e na API (`FL_DATE`, `OP_UNIQUE_CARRIER`, ...). Ficheiros que já usam estes nomes são lidos como estão. Com os ficheiros PREZIP, 2022–2023 dá os mesmos 13,3M voos depois da limpeza.
+
 Features calculadas a partir de **outros voos** (no pré-processamento, depois de remover cancelados/desviados). Todas usam o mesmo **momento da previsão**: `cutoff = CRS_DEP_TIME − lead_minutes`, definido uma única vez em `prediction.lead_minutes` ([`bts_flights_config.yaml`](../configs/datasets/bts_flights_config.yaml)) – **60 min por defeito** (conservador) até o #89 confirmar quando o leaderboard pede previsões. `ARR_DELAY` só é usado para voos que **já aterraram antes do cutoff** e é sempre removido antes de gravar o Parquet (`remove_after_features`).
 
 ## Avião: voo anterior do mesmo `TAIL_NUM` (Issue #55)
@@ -56,7 +58,7 @@ Para cada voo, as **chegadas ao seu `ORIGIN` que já aterraram** na janela `[cut
 | `ORIGIN_ARR_DELAYED_SHARE` | % com `ARR_DELAY ≥ 15` min |
 
 ### Decisões
-- **Chegadas, não partidas:** o download BTS não tem `DEP_DELAY`/`DEP_TIME`, por isso não se sabe quando as outras partidas saíram realmente. Se o #57 passar a incluir essas colunas, pode acrescentar-se a versão com partidas.
+- **Chegadas, não partidas:** o download BTS antigo não tinha `DEP_DELAY`/`DEP_TIME`, por isso não se sabia quando as outras partidas saíram realmente. O download do #57 (ficheiros PREZIP) já as tem: `DEP_TIME`, `DEP_DELAY`, `TAXI_OUT` e `LATE_AIRCRAFT_DELAY` são lidas (`source.columns`) e, tal como `ARR_DELAY`, removidas antes de gravar (`remove_after_features`). A versão com partidas está [mais abaixo](#aeroporto-de-origem-partidas-recentes-issue-54-versão-com-partidas).
 - **Anti-leakage:** só chegadas com hora **real** de aterragem antes do cutoff (uma chegada atrasada que ainda não aterrou é ignorada); o próprio voo parte de `ORIGIN`, por isso nunca é uma dessas chegadas.
 - **Fusos horários:** a aterragem em `ORIGIN` e a partida de `ORIGIN` são horas locais do mesmo aeroporto → comparam-se diretamente (não é preciso converter para UTC).
 - **Sem chegadas na janela** (12% dos voos, sobretudo de madrugada): `ORIGIN_ARR_COUNT = 0` funciona como indicador; o imputer trata os valores em falta.
@@ -77,3 +79,45 @@ A origem acrescenta +0.016 por cima do avião: as duas features são complementa
 
 ### Inferência
 Tal como o #55, precisa do lookup (#61) para ter as chegadas recentes do download BTS, com a mesma função e o mesmo `lead_minutes`.
+
+
+## Aeroporto de origem: partidas recentes (Issue #54, versão com partidas)
+
+Código: `add_origin_departure_features` em [`src/data/origin_delay_features.py`](../src/data/origin_delay_features.py) · `origin_departures` na config. Só possível com o download do #57, que tem `DEP_DELAY` e `TAXI_OUT`.
+
+Para cada voo, as **outras partidas do seu `ORIGIN` que já descolaram** na janela `[cutoff − window_hours, cutoff)` (**2 h**):
+
+| Coluna | Definição |
+|---|---|
+| `ORIGIN_DEP_COUNT` | nº de partidas na janela (**0 = sem dados** → as outras colunas ficam em falta) |
+| `ORIGIN_DEP_DELAY_MEAN` | média de `DEP_DELAY` (min) |
+| `ORIGIN_DEP_DELAY_MAX` | máximo de `DEP_DELAY` (min) |
+| `ORIGIN_DEP_DELAYED_SHARE` | % com `DEP_DELAY ≥ 15` min |
+| `ORIGIN_TAXI_OUT_MEAN` | média de `TAXI_OUT` (min): congestionamento em pista |
+
+### Regras anti-leakage
+- **Descolagem, não saída da porta:** uma partida só conta quando já **descolou** antes do cutoff (`partida programada + DEP_DELAY + TAXI_OUT`), porque só aí se conhecem o `DEP_DELAY` **e** o `TAXI_OUT`. Um avião que já saiu da porta mas ainda está a rolar é ignorado.
+- **O próprio voo é excluído explicitamente:** ao contrário das chegadas, também parte de `ORIGIN`. Só entraria na própria janela se descolasse antes do seu cutoff (por exemplo, `lead_minutes: 0` e saída antecipada), mas a regra não depende disso.
+- `DEP_DELAY`/`TAXI_OUT` só vêm de **outros** voos e são removidos antes de gravar o Parquet (`remove_after_features`). Os voos a prever (API) não os têm: recebem as features na mesma.
+- **Fusos horários e meia-noite:** tudo é hora local do mesmo aeroporto; o atraso é somado à data e hora programadas, por isso uma descolagem depois da meia-noite cai no dia certo.
+- Testes: exemplos à mão, o resultado do próprio voo e de voos posteriores nunca muda as features, e comparação com um cálculo voo a voo (força bruta) em dados aleatórios.
+
+### Evidência (2022–2023, `lead_minutes: 60`)
+- Sem partidas na janela: 10,4% dos voos (mediana: 26 partidas).
+- Taxa de atraso do voo por % de partidas atrasadas na origem: ≤10% → 14,3% · 10–20% → 19,7% · 20–30% → 26,3% · 30–50% → 34,8% · >50% → **50,2%** (média 20,8%).
+- Por `TAXI_OUT` médio na origem: ≤15 min → 18,5% · 15–20 → 21,3% · 20–25 → 25,0% · 25–30 → 31,8% · >30 → **50,9%**.
+- Correlação com a % de chegadas atrasadas: 0,62 – medem quase o mesmo (atraso no aeroporto).
+- `python -m src.models.compare_features` (HistGradientBoosting, treino < 2023-07 (20%), teste H2 2023):
+
+| Features | macro-F1 base | com as features | Ganho |
+|---|---|---|---|
+| + chegadas (#54) | 0.384 | 0.411 | +0.027 |
+| + partidas | 0.384 | 0.408 | +0.024 |
+| + chegadas + partidas | 0.384 | 0.415 | +0.031 |
+| + avião + chegadas | 0.384 | 0.475 | +0.091 |
+| **+ avião + chegadas + partidas** | 0.384 | **0.478** | **+0.094** |
+
+Sozinhas, as partidas valem quase o mesmo que as chegadas, mas acrescentam pouco por cima delas (+0.004) e por cima de avião + chegadas (**+0.003**; recall da classe 1 0.387 → 0.399). Medem sobretudo o mesmo atraso no aeroporto. O ganho está acima do ruído entre execuções (macro-F1 base 0.3836–0.3842), mas é marginal: só compensa juntá-las ao modelo de produção se o lookup (#61) as puder calcular sem custo extra.
+
+### Inferência
+Como as outras features de outros voos, precisa do lookup (#61) com a mesma função e o mesmo `lead_minutes`; o modelo de produção ainda não a usa. Para o tráfego `live`, só tem valor se houver partidas do mesmo dia com `DEP_DELAY`/`TAXI_OUT` conhecidos no momento da previsão – ver #89.

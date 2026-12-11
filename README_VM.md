@@ -233,7 +233,38 @@ import pandas as pd
 df = pd.read_sql("SELECT * FROM predictions", sqlite3.connect("predictions_export.db"))
 ```
 
-## 7. Monitorização: Prometheus e Grafana
+## 7. Drift das features de entrada
+
+O job `src/monitoring/drift_job.py` compara os pedidos `live` registados (por defeito, as últimas 24 h) com a distribuição do treino em `src/monitoring/drift_reference.json`. O tráfego `sandbox` fica de fora. Limiares: PSI > 0,1 `warn` e > 0,25 `alert`; categorias nunca vistas > 5% `warn` e > 15% `alert`; janelas com menos de 500 voos não são avaliadas (`insufficient_data`).
+
+Uma execução (escreve `drift_report.json`, `drift_history.csv` e `drift.prom` em `--out`):
+
+```bash
+docker exec flight-delay-inference python -m src.monitoring.drift_job run \
+  --db /app/logs/predictions.db --out /app/logs/drift
+```
+
+Para o Prometheus, `serve` repete o cálculo a cada `--interval` segundos e expõe as métricas `flight_delay_drift_*` em `:9108/metrics`:
+
+```bash
+docker exec -d flight-delay-inference python -m src.monitoring.drift_job serve \
+  --db /app/logs/predictions.db --out /app/logs/drift --interval 3600
+```
+
+Configuração de scrape (a juntar à do Prometheus do #60) e alertas em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml):
+
+```yaml
+scrape_configs:
+  - job_name: flight-delay-drift
+    scrape_interval: 5m
+    static_configs:
+      - targets: ["127.0.0.1:9108"]
+```
+
+O `docker exec -d` não sobrevive a um redeploy do contentor: depois de cada deploy, volta a lançar o comando. O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
+
+
+## 8. Monitorização: Prometheus e Grafana
 
 O Prometheus recolhe a cada 15 segundos as métricas da API (`/metrics`), e o Grafana mostra-as em dashboards. Os dois correm em Docker na VM, ao lado da API, e são instalados pelo mesmo deploy automático.
 
@@ -245,7 +276,7 @@ O Prometheus recolhe a cada 15 segundos as métricas da API (`/metrics`), e o Gr
 | **Configuração** | [`deploy/monitoring/`](deploy/monitoring/): scrape, datasource e dashboards em JSON |
 | **Volumes Docker** | `flight-delay-inference_prometheus_data` (90 dias ou 5 GB de histórico) e `flight-delay-inference_grafana_data` (utilizadores e definições) |
 
-### 7.1. Primeira instalação: criar o secret
+### 8.1. Primeira instalação: criar o secret
 
 Antes do primeiro deploy com monitorização, cria o secret com a password do Grafana: no GitHub, **Settings** → **Secrets and variables** → **Actions** → **New repository secret**, com o nome `GRAFANA_ADMIN_PASSWORD`.
 
@@ -257,7 +288,7 @@ A password só é aplicada quando o volume do Grafana é criado, no primeiro arr
 docker exec flight-delay-grafana grafana cli admin reset-admin-password '<nova password>'
 ```
 
-### 7.2. Abrir o Grafana
+### 8.2. Abrir o Grafana
 
 Com a VPN ligada, abre <http://10.17.0.220:3000>.
 
@@ -269,7 +300,7 @@ ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 admin@10.17.0.220
 
 Enquanto essa sessão estiver aberta, o Grafana fica em <http://localhost:3000> e o Prometheus em <http://localhost:9090>. Em **Status** → **Targets** do Prometheus, o job `inference` deve estar **UP**.
 
-### 7.3. Alterar um dashboard
+### 8.3. Alterar um dashboard
 
 Os dashboards vêm dos ficheiros JSON do repositório: as alterações feitas no Grafana **não são guardadas**. Para mudar um dashboard:
 
@@ -279,7 +310,7 @@ Os dashboards vêm dos ficheiros JSON do repositório: as alterações feitas no
 
 O deploy recria o Prometheus e o Grafana só quando algum ficheiro de `deploy/monitoring/` muda. Os volumes são mantidos, por isso o histórico das métricas não se perde.
 
-### 7.4. Ver o estado dentro da VM
+### 8.4. Ver o estado dentro da VM
 
 ```bash
 docker ps --filter name=flight-delay
@@ -300,5 +331,5 @@ Tal como o volume das predições, **nunca corras `docker compose down -v` nem `
 | Erro `401` ou de autenticação no treino | Credenciais erradas no `.env` | Confirma o `MLFLOW_TRACKING_USERNAME` e o `MLFLOW_TRACKING_PASSWORD` |
 | `ModuleNotFoundError: No module named 'src'` | Corrido da pasta errada ou sem `-m` | Corre `python -m src.models.train` na raiz do repositório |
 | `FileNotFoundError` em `bts.parquet` | Faltam os dados processados | Segue o [passo 4.3](#43-confirmar-que-tens-os-dados) |
-| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 7.1](#71-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 7.2](#72-abrir-o-grafana) |
+| O Grafana não abre em `:3000` | Monitorização não instalada (falta o secret) ou porto bloqueado | Vê o [passo 7.1](#81-primeira-instalação-criar-o-secret) ou usa o túnel SSH do [passo 7.2](#82-abrir-o-grafana) |
 | Painéis do Grafana sem dados | O Prometheus não consegue ler a API | Em **Status** → **Targets** do Prometheus, o job `inference` tem de estar **UP**; confirma `curl http://127.0.0.1:8080/metrics` na VM |

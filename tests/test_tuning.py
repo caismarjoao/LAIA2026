@@ -31,6 +31,11 @@ def project_dir(tmp_path, monkeypatch):
             "ORIGIN_ARR_DELAY_MEAN": rng.normal(5, 20, n),
             "ORIGIN_ARR_DELAY_MAX": rng.uniform(0, 200, n),
             "ORIGIN_ARR_DELAYED_SHARE": rng.uniform(0, 1, n),
+            "ORIGIN_DEP_COUNT": rng.integers(0, 50, n),
+            "ORIGIN_DEP_DELAY_MEAN": rng.normal(5, 20, n),
+            "ORIGIN_DEP_DELAY_MAX": rng.uniform(0, 200, n),
+            "ORIGIN_DEP_DELAYED_SHARE": rng.uniform(0, 1, n),
+            "ORIGIN_TAXI_OUT_MEAN": rng.uniform(5, 40, n),
         }
     )
     (tmp_path / "data" / "processed").mkdir(parents=True)
@@ -82,6 +87,7 @@ def test_split_comparison_logs_three_scenarios(project_dir, monkeypatch):
     [
         ("previous_leg", "PREV_GROUND_SLACK"),
         ("previous_leg,origin_delays", "ORIGIN_ARR_DELAYED_SHARE"),
+        ("origin_delays,origin_departures", "ORIGIN_TAXI_OUT_MEAN"),
     ],
 )
 def test_feature_comparison_trains_baseline_and_extended_model(

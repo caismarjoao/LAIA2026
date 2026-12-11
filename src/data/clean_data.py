@@ -20,13 +20,20 @@ def filter_flights(data, config):
     return data.drop(columns=["CANCELLED", "DIVERTED"], errors="ignore")
 
 
-def handle_missing_values(data):
-    return data.dropna()
+def handle_missing_values(data, keep_missing=()):
+    """Drop rows with missing values, ignoring the columns in `keep_missing`."""
+    subset = [column for column in data.columns if column not in set(keep_missing)]
+    return data.dropna(subset=subset)
 
 
 def clean_data(data, config):
     data = filter_flights(data, config)
-    data = handle_missing_values(data)
+    # Outcomes kept only for the features from other flights (often missing,
+    # e.g. LATE_AIRCRAFT_DELAY) must not drop the flight.
+    keep_missing = (
+        config.get("schema", {}).get("columns", {}).get("remove_after_features", [])
+    )
+    data = handle_missing_values(data, keep_missing)
     return data
 
 
