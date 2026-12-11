@@ -146,8 +146,56 @@ Sucesso! O teu pipeline está pronto para Produção.
 3. Quando for pedido o login, usa:
    - **Username:** `admin` (tudo em minúsculas)
    - **Password:** `<password>`
-4. Em **Experiments**, abre `flight_delay_training`. Cada treino aparece como um run `multi_model_temporal_split`; expande-o para ver um run por modelo e abre `comparison/models.csv` para a tabela de comparação.
-5. Em **Models**, abre `flight-delay-classifier` para ver as versões registadas do modelo.
+4. Em **Experiments**, abre `flight_delay_training`. Cada treino aparece como um run `multi_model_temporal_split`; expande-o (**+** à esquerda do nome) para ver um run por modelo (`stage=selection`) e o run `refit_<modelo>` (`stage=refit`). Abre `comparison/models.csv` no run pai para a tabela de comparação.
+5. Em **Models**, abre `flight-delay-classifier` para ver as versões registadas do modelo (ver secção 5.1).
+
+### 5.1. Model Registry: versões, aliases e tags
+
+Cada treino (`python -m src.models.train_model`, também corrido pelo workflow **Train** em cada push para a `main`) faz:
+
+1. **Seleção:** treina os modelos de `configs/models.yaml` (ou só os de `TRAIN_MODELS`) numa amostra `TRAIN_FRACTION` do período de treino (< 2023-07-01) e avalia-os no teste (>= 2023-07-01). Ganha o melhor `test_f1_macro`; em empate técnico (diferença <= 0.005) ganha o mais leve.
+2. **Retreino:** o vencedor é treinado de novo, com os mesmos hiperparâmetros, em **todos os dados** (treino + teste, amostra `REFIT_FRACTION`), para o modelo em produção conhecer também os meses mais recentes. Este modelo já viu o teste, por isso não tem métricas de teste próprias: usa as do run de seleção.
+3. **Registo:** o modelo retreinado é registado como uma nova versão de `flight-delay-classifier`.
+
+**Nome e versões.** Há um único modelo registado, `flight-delay-classifier` (variável `MODEL_NAME`). Cada treino cria uma versão nova (1, 2, 3, …), que nunca é alterada nem apagada.
+
+**Aliases** (nomes que apontam para uma versão e mudam de sítio):
+
+| Alias | Aponta para | Quem o muda |
+|---|---|---|
+| `staging` | A última versão treinada, seja melhor ou não | O treino, sempre |
+| `champion` | A versão servida pela API (`MODEL_ALIAS`) | O treino, só se o `test_f1_macro` da nova versão for maior; ou à mão (rollback) |
+
+**Tags de cada versão:**
+
+| Tag | Significado |
+|---|---|
+| `model_name` | Algoritmo (ex.: `hist_gradient_boosting`) |
+| `test_f1_macro`, `test_accuracy`, `test_balanced_accuracy`, `test_f1_weighted` | Métricas de teste do run de seleção |
+| `selection_metric` | Métrica usada para escolher e promover (`test_f1_macro`) |
+| `selection_run_id` | Run onde essas métricas foram medidas |
+| `refit_run_id` | Run que treinou o modelo registado |
+| `parent_run_id` | Run pai do treino (tabela de comparação) |
+| `git_commit` | Commit do código usado |
+| `data_version`, `data_md5` | Versão (MD5) do ficheiro de dados |
+| `train_fraction`, `refit_fraction` | Amostras usadas na seleção e no retreino |
+| `refit_n_rows`, `refit_date_range` | Número de voos e intervalo de datas do retreino |
+
+**Rollback:** para voltar a servir uma versão anterior, passa-lhe o alias `champion` e reinicia a API:
+
+```bash
+python -m src.models.promote_model <versao>
+```
+
+**Variáveis do treino:**
+
+| Variável | Por omissão | Significado |
+|---|---|---|
+| `TRAIN_FRACTION` | `0.2` | Amostra do período de treino usada na seleção |
+| `TRAIN_MODELS` | vazio (= todos) | Modelos a comparar, separados por vírgulas |
+| `REFIT_FRACTION` | `1.0` | Amostra de todos os dados usada no retreino do vencedor |
+
+> **Modo rápido:** neste momento o `.github/workflows/train.yml` define `TRAIN_MODELS=hist_gradient_boosting` e `REFIT_FRACTION=0.1`, para os treinos automáticos serem curtos. Para voltar ao fluxo completo (os 3 modelos e o retreino com 100%), basta apagar essas duas linhas do bloco `env` do passo **Treino**.
 
 ## 6. Consultar o registo de pedidos e predições
 
