@@ -475,12 +475,14 @@ Para o relatório, tira screenshots de três sítios: o dashboard **Flight Delay
 
 As features que usam outros voos (voo anterior do avião #55, chegadas e partidas recentes na origem #54) são calculadas, na inferência, a partir do download BTS guardado num *store* de Parquet (`src/inference/lookup.py`). Aplica as **mesmas funções do treino**, com o mesmo `lead_minutes` e as mesmas janelas (ficam no `manifest.json` do store), e só usa resultados conhecidos antes de `CRS_DEP_TIME - lead_minutes`. Os voos do próprio pedido são sempre retirados do histórico (`FL_DATE`, companhia, nº de voo, origem e hora). Se não houver dados (data fora do download, aeroporto ou avião desconhecidos), nunca falha: contagens e `PREV_LEG_STATUS` ficam a 0 e as restantes features levam a média do treino (`fallback.json`) ou ficam em falta, para o pipeline imputar.
 
-Regra do histórico (`lookup.history` no `bts_flights_config.yaml`, ou `LOOKUP_HISTORY` no contentor), a decidir no #89:
+Regra do histórico (`lookup.history` no `bts_flights_config.yaml`, ou `LOOKUP_HISTORY` no contentor), decidida no #89 (ver [`docs/features.md`](docs/features.md#voos-do-leaderboard-no-download-e-regra-do-lookup-issue-89)):
 
 | Valor | O que usa |
 |---|---|
-| `same_day` (por defeito, como no treino) | Os dias `FL_DATE-1` e `FL_DATE`, só com resultados anteriores ao corte |
-| `previous_days` | Só resultados de dias **antes** de `FL_DATE` (regra estrita, se os voos do leaderboard estiverem no download) |
+| `previous_days` (por defeito) | Só resultados de dias **antes** de `FL_DATE`. Seguro também para o sandbox, cujos voos (janeiro de 2024) estão no download |
+| `same_day` | Os dias `FL_DATE-1` e `FL_DATE`, só com resultados anteriores ao corte, como as features do treino. Só para voos fora do download |
+
+Para verificar se os voos que o leaderboard enviou estão no download: `docker exec flight-delay-inference python -m src.inference.eval_flights --db /app/logs/predictions.db --store /app/lookup`.
 
 Construir o store (num PC com `data/raw/bts/2024..2026` no formato PREZIP; um mês de cada vez, por isso usa pouca memória) e copiá-lo para a VM:
 
