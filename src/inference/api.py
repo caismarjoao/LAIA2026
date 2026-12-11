@@ -123,7 +123,8 @@ def classify(payload: ClassifyRequest, request: Request):
             raise ValueError("Wrong output count")
     except (ValueError, TypeError, RuntimeError, ValidationError):
         logger.exception("Inference or response validation failed")
-        raise HTTPException(status_code=500, detail="Inference failed")
+        # Logged above; the client only gets the generic 500.
+        raise HTTPException(status_code=500, detail="Inference failed") from None
 
     metrics.observe_predictions(response.classifications, payload.mode)
     _log_predictions(request, flights, response.classifications, payload.mode)

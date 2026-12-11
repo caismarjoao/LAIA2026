@@ -1,7 +1,9 @@
-import pytest
 from pathlib import Path
+
 import pandas as pd
-from src.data.load_data import load_csv, load_config
+import pytest
+
+from src.data.load_data import load_config, load_csv
 from src.data.merge_raw_csv import merge_csv_bts_flight
 
 

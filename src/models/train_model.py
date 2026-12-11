@@ -43,13 +43,13 @@ import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from mlflow import MlflowClient
 from mlflow.models import infer_signature
+from sklearn.dummy import DummyClassifier
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
     classification_report,
     confusion_matrix,
 )
-from sklearn.dummy import DummyClassifier
 from sklearn.utils.multiclass import unique_labels
 
 from src.data.clean_data import (
@@ -410,15 +410,27 @@ def refit_and_log_model(best_row, params, X_all, y_all, refit_params, lineage):
     }
 
 
+# Parâmetros do retreino quando o candidato é rejeitado e o retreino é saltado
+SKIPPED_REFIT = {
+    "skipped": True,
+    "refit_fraction": 0.0,
+    "n_refit": 0,
+    "refit_start_date": "",
+    "refit_end_date": "",
+}
+
+
 def version_tags(
     best_row, refit, refit_params, parent_run_id, lineage, baseline_row
 ) -> dict:
     """Tags da versão registada: de onde vem, com que código/dados e quão boa é."""
     baseline_score = float(baseline_row[SELECTION_METRIC])
+    skipped = refit_params.get("skipped", False)
     return {
         "model_name": best_row["model"],
         "selection_run_id": best_row["run_id"],
-        "refit_run_id": refit["run_id"],
+        "refit": "skipped_rejected" if skipped else "done",
+        "refit_run_id": refit["run_id"] or "none",
         "parent_run_id": parent_run_id,
         "git_commit": lineage["tags"]["git_commit"],
         "data_version": lineage["tags"]["data_version"],
@@ -427,7 +439,9 @@ def version_tags(
         "refit_fraction": str(refit_params["refit_fraction"]),
         "refit_n_rows": str(refit_params["n_refit"]),
         "refit_date_range": (
-            f"{refit_params['refit_start_date']}..{refit_params['refit_end_date']}"
+            "none"
+            if skipped
+            else f"{refit_params['refit_start_date']}..{refit_params['refit_end_date']}"
         ),
         "selection_metric": SELECTION_METRIC,
         **{metric: str(float(best_row[metric])) for metric in VERSION_METRIC_TAGS},
@@ -648,9 +662,13 @@ def training_summary_markdown(
         "### Modelo registado",
         "",
         f"- `{MLFLOW_REGISTERED_MODEL}` versão **{model_version.version}** (alias `staging`)",
-        f"- Retreinado com {refit_params['n_refit']} voos "
-        f"({refit_params['refit_start_date']} a {refit_params['refit_end_date']}, "
-        f"amostra {REFIT_FRACTION:.0%})",
+        (
+            "- Retreino saltado (candidato rejeitado): registado o modelo de seleção"
+            if refit_params.get("skipped")
+            else f"- Retreinado com {refit_params['n_refit']} voos "
+            f"({refit_params['refit_start_date']} a {refit_params['refit_end_date']}, "
+            f"amostra {REFIT_FRACTION:.0%})"
+        ),
         "",
         f"### Quality gate: {status}",
         "",
@@ -847,22 +865,34 @@ def main():
         del X_train, y_train, X_test, y_test, predictions
         gc.collect()
 
-        X_refit, y_refit, refit_params = load_refit_data(data_path, project_root)
-        print(
-            f"\n6. A retreinar '{best_row['model']}' com todos os dados "
-            f"({REFIT_FRACTION:.0%} de {refit_params['n_refit_before_sampling']} voos)..."
-        )
-        refit = refit_and_log_model(
-            best_row,
-            get_model_params(models_config, best_row["model"]),
-            X_refit,
-            y_refit,
-            refit_params,
-            lineage,
-        )
-        mlflow.set_tag("refit_run_id", refit["run_id"])
-        del X_refit, y_refit
-        gc.collect()
+        if decision["promote"]:
+            X_refit, y_refit, refit_params = load_refit_data(data_path, project_root)
+            print(
+                f"\n6. A retreinar '{best_row['model']}' com todos os dados "
+                f"({REFIT_FRACTION:.0%} de {refit_params['n_refit_before_sampling']} voos)..."
+            )
+            refit = refit_and_log_model(
+                best_row,
+                get_model_params(models_config, best_row["model"]),
+                X_refit,
+                y_refit,
+                refit_params,
+                lineage,
+            )
+            mlflow.set_tag("refit_run_id", refit["run_id"])
+            del X_refit, y_refit
+            gc.collect()
+        else:
+            # Rejeitado: o retreino não vai a champion, por isso não se gasta a
+            # memória (o refit com 100% não cabe na VM ao lado dos serviços).
+            # Regista-se o modelo de seleção, para a decisão ficar na versão.
+            print(
+                "\n6. Candidato rejeitado: retreino saltado; "
+                "regista-se o modelo de seleção."
+            )
+            refit = {"run_id": None, "model_uri": best_row["model_uri"]}
+            refit_params = SKIPPED_REFIT
+            mlflow.set_tag("refit", "skipped_rejected")
 
         print("7. A registar o modelo retreinado no Model Registry...")
         model_version = mlflow.register_model(

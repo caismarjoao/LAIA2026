@@ -10,9 +10,9 @@ from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
 import src.inference.api as api_module
+from src.data.calendar_features import derive_calendar_features
 from src.inference.contract import assert_model_contract
 from src.inference.schemas import LEGACY_MODEL_FEATURES, MODEL_FEATURES
-from src.data.calendar_features import derive_calendar_features
 
 # A raw BTS record as the evaluator would send it: original column names,
 # FL_DATE instead of our derived calendar columns, plus columns we do not use.

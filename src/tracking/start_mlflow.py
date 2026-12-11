@@ -21,7 +21,8 @@ def start_mlflow():
         "--default-artifact-root",
         str(artifacts_dir),
         "--host",
-        "0.0.0.0",
+        # Local development server, reachable from the docker compose containers.
+        "0.0.0.0",  # nosec B104
         "--port",
         "5000",
     ]

@@ -6,16 +6,16 @@ from typing import Union
 import pandas as pd
 import pyarrow.parquet as parquet
 
-from src.data.load_data import load_config
-from src.data.merge_raw_csv import merge_csv_bts_flight
-from src.data.validate_data import validate_data
 from src.data.clean_data import clean_data
 from src.data.feature_engineering import feature_engineering
+from src.data.load_data import load_config
+from src.data.merge_raw_csv import merge_csv_bts_flight
 from src.data.origin_delay_features import (
     add_origin_delay_features,
     add_origin_departure_features,
 )
 from src.data.previous_leg_features import add_previous_leg_features
+from src.data.validate_data import validate_data
 
 PathLike = Union[str, Path]
 

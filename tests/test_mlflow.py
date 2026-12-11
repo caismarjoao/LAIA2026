@@ -1,8 +1,9 @@
-import mlflow
-from mlflow.tracking import MlflowClient
-import uuid
-import pytest
 import urllib.request
+import uuid
+
+import mlflow
+import pytest
+from mlflow.tracking import MlflowClient
 
 # mlflow server must be running before executing this test.
 # You can start it by running the following command in a separate terminal:

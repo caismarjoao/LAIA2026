@@ -83,6 +83,13 @@ def _range_max(values: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray
     return out
 
 
+def _window_sum(values, lo, hi, rank, is_self) -> np.ndarray:
+    """sum(values[lo:hi]) for every pair, without the flight's own value (at rank)."""
+    cumulative = np.concatenate([[0.0], np.cumsum(values)])
+    own = np.where(is_self, values[rank], 0.0)
+    return cumulative[hi] - cumulative[lo] - own
+
+
 def add_origin_delay_features(
     df: pd.DataFrame, *, lead_minutes: int, window_hours: float = 2
 ) -> pd.DataFrame:
@@ -177,16 +184,12 @@ def add_origin_departure_features(
         rank = rank_of[flights]
         is_self = (rank >= lo) & (rank < hi)  # never use the flight's own outcome
         n = hi - lo - is_self
-
-        def window_sum(values):
-            cumulative = np.concatenate([[0.0], np.cumsum(values)])
-            own = np.where(is_self, values[rank], 0.0)
-            return cumulative[hi] - cumulative[lo] - own
+        window = (lo, hi, rank, is_self)
 
         with np.errstate(invalid="ignore", divide="ignore"):
-            mean[flights] = window_sum(delays) / n
-            share[flights] = window_sum(delays >= DELAYED_MINUTES) / n
-            taxi[flights] = window_sum(taxis) / n
+            mean[flights] = _window_sum(delays, *window) / n
+            share[flights] = _window_sum(delays >= DELAYED_MINUTES, *window) / n
+            taxi[flights] = _window_sum(taxis, *window) / n
         worst[flights] = np.fmax(
             _range_max(delays, lo, np.where(is_self, rank, hi)),
             _range_max(delays, np.where(is_self, rank + 1, hi), hi),

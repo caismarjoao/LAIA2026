@@ -135,7 +135,9 @@ def test_range_max_matches_brute_force(seed):
     values = rng.normal(size=200)
     lo = rng.integers(0, 200, 500)
     hi = np.minimum(lo + rng.integers(0, 60, 500), 200)
-    expected = [values[a:b].max() if b > a else np.nan for a, b in zip(lo, hi)]
+    expected = [
+        values[a:b].max() if b > a else np.nan for a, b in zip(lo, hi, strict=True)
+    ]
     np.testing.assert_allclose(_range_max(values, lo, hi), expected)
 
 

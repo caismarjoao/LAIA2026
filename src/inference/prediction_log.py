@@ -395,7 +395,9 @@ class PredictionLogger:
         with conn:
             for table in _RETAINED_TABLES:
                 deleted += conn.execute(
-                    f"DELETE FROM {table} WHERE received_at < ?", (cutoff,)
+                    # table comes from the _RETAINED_TABLES constant, never input
+                    f"DELETE FROM {table} WHERE received_at < ?",  # nosec B608
+                    (cutoff,),
                 ).rowcount
         if deleted:
             conn.execute("PRAGMA incremental_vacuum")
@@ -417,7 +419,9 @@ def _create_schema(conn: sqlite3.Connection) -> None:
 def _rows_for_request(
     request_id, received_at, mode, model_info, feature_names, flights, predictions
 ):
-    for index, (flight, prediction) in enumerate(zip(flights, predictions)):
+    for index, (flight, prediction) in enumerate(
+        zip(flights, predictions, strict=True)
+    ):
         yield (
             request_id,
             index,
@@ -443,7 +447,7 @@ def _rows_for_request(
 
 
 def _label_rows(request_id, mode, received_at, labels, outcomes):
-    for index, (label, outcome) in enumerate(zip(labels, outcomes)):
+    for index, (label, outcome) in enumerate(zip(labels, outcomes, strict=True)):
         yield (
             request_id,
             index,

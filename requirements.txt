@@ -11,7 +11,5 @@ prometheus-client==0.26.0
 docker
 pytest
 pytest-cov
-black
-flake8
-bandit
+-r requirements-lint.txt
 httpx2

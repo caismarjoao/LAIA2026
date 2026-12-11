@@ -296,8 +296,13 @@ class FlightLookup:
 def _prepare_query(flights: pd.DataFrame | list[dict]) -> pd.DataFrame:
     df = pd.DataFrame(flights) if not isinstance(flights, pd.DataFrame) else flights
     df = df.reset_index(drop=True)
-    column = lambda name: df[name] if name in df else pd.Series(np.nan, index=df.index)
-    numeric = lambda name: pd.to_numeric(column(name), errors="coerce")
+
+    def column(name):
+        return df[name] if name in df else pd.Series(np.nan, index=df.index)
+
+    def numeric(name):
+        return pd.to_numeric(column(name), errors="coerce")
+
     tail = column("TAIL_NUM").astype("string").str.strip().str.upper()
     return pd.DataFrame(
         {
