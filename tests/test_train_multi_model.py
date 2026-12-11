@@ -122,6 +122,74 @@ def test_parent_logs_comparison_table(trained):
     assert table["selected"].sum() == 1
 
 
+def test_every_run_is_traceable_to_code_and_data(trained):
+    """Issue #62: commit do código e versão dos dados em todos os runs."""
+    from src.models.tracking import file_md5
+
+    expected_md5 = file_md5(trained["dir"] / "data" / "processed" / "bts.parquet")
+    runs = pd.concat([trained["parent"], trained["children"]])
+    assert (runs["tags.data_md5"] == expected_md5).all()
+    assert (runs["tags.data_version"] == expected_md5[:12]).all()
+    assert runs["tags.git_commit"].str.len().gt(0).all()
+
+    client = MlflowClient()
+    for run_id in runs["run_id"]:
+        inputs = client.get_run(run_id).inputs.dataset_inputs
+        contexts = {tag.value for i in inputs for tag in i.tags}
+        assert {"training", "testing"} <= contexts
+        assert {i.dataset.digest for i in inputs} == {expected_md5[:12]}
+
+
+def test_every_model_logs_full_evaluation_artifacts(trained):
+    """Issue #62: matriz de confusão (imagem), report, subgrupos, features e config."""
+    client = MlflowClient()
+    for _, child in trained["children"].iterrows():
+        run_id = child["run_id"]
+        evaluation = {a.path for a in client.list_artifacts(run_id, "evaluation")}
+        assert {
+            "evaluation/confusion_matrix.png",
+            "evaluation/confusion_matrix.csv",
+            "evaluation/classification_report.json",
+            "evaluation/classification_report.txt",
+            "evaluation/metrics_by_carrier.csv",
+            "evaluation/metrics_by_origin.csv",
+        } <= evaluation
+        config = {a.path for a in client.list_artifacts(run_id, "config")}
+        assert {"config/models.yaml", "config/bts_flights_config.yaml"} <= config
+
+        by_carrier = pd.read_csv(
+            io.StringIO(
+                mlflow.artifacts.load_text(
+                    f"runs:/{run_id}/evaluation/metrics_by_carrier.csv"
+                )
+            )
+        )
+        assert set(by_carrier["OP_UNIQUE_CARRIER"]) == {"AA", "WN", "DL"}
+        assert by_carrier["n_flights"].sum() == int(child["params.n_val"])
+
+        spec = mlflow.artifacts.load_dict(f"runs:/{run_id}/features/feature_spec.json")
+        assert spec["input_features"] == train_model.input_features
+        assert spec["n_preprocessed_features"] == len(spec["preprocessed_features"])
+
+        for split in ("train", "test"):
+            shares = [child[f"metrics.{split}_class_share_{k}"] for k in (0, 1, 2)]
+            assert sum(shares) == pytest.approx(1.0)
+        assert child["metrics.test_rows"] == int(child["params.n_val"])
+
+
+def test_logged_model_carries_its_encoders(trained):
+    """Issue #62: o preprocessor (encoders ajustados) vai dentro do modelo registado."""
+    run_id = trained["parent"]["tags.best_run_id"].iloc[0]
+    logged = MlflowClient().search_logged_models(
+        experiment_ids=[trained["parent"]["experiment_id"].iloc[0]],
+        filter_string=f"source_run_id = '{run_id}'",
+    )
+    pipeline = mlflow.sklearn.load_model(logged[0].model_uri)
+    preprocessor = pipeline.named_steps["preprocessor"]
+    fitted = {name for name, _, _ in preprocessor.transformers_}
+    assert {"num", "cat_onehot", "cat_target"} <= fitted
+
+
 def test_best_model_is_registered_and_champion(trained):
     children = trained["children"]
     rows = [

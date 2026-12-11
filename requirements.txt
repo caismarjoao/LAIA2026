@@ -5,6 +5,7 @@ pyarrow
 scikit-learn==1.9.1
 joblib
 mlflow==3.18
+matplotlib==3.11.2
 python-dotenv
 prometheus-client==0.26.0
 docker
