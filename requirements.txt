@@ -6,6 +6,7 @@ scikit-learn==1.9.1
 joblib
 mlflow==3.18
 python-dotenv
+prometheus-client==0.26.0
 docker
 pytest
 pytest-cov

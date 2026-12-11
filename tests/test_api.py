@@ -7,6 +7,7 @@ import sqlite3
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
 
 import src.inference.api as api_module
 from src.inference.contract import assert_model_contract
@@ -579,3 +580,146 @@ def test_storage_failure_asks_for_retry(client, monkeypatch):
     monkeypatch.setattr(client.app.state, "prediction_logger", BrokenLogger())
     response = client.post("/labels", json=labels_body())
     assert response.status_code == 503
+
+
+# ---------- Prometheus metrics (GET /metrics) ----------
+# The registry is global and shared by all tests, so every check compares the
+# value before and after the request.
+
+
+def metric(sample, /, **labels):
+    return REGISTRY.get_sample_value(sample, labels) or 0.0
+
+
+def test_metrics_endpoint_exposes_prometheus_text(client):
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    for name in (
+        "http_requests_total",
+        "http_request_duration_seconds",
+        "classify_batch_size",
+        "predictions_total",
+        "model_info",
+    ):
+        assert f"# TYPE {name}" in response.text
+    assert "/metrics" not in client.get("/openapi.json").json()["paths"]
+
+
+def test_model_version_is_exposed(client):
+    assert metric("model_info", name="test-model", alias="champion", version="1") == 1
+
+
+def test_classify_counts_requests_latency_batch_and_classes(client):
+    before = {
+        "requests": metric(
+            "http_requests_total", endpoint="/classify", method="POST", status="200"
+        ),
+        "latency": metric("http_request_duration_seconds_count", endpoint="/classify"),
+        "batches": metric("classify_batch_size_count"),
+        "flights": metric("classify_batch_size_sum"),
+        "on_time": metric("predictions_total", category="on_time", mode="live"),
+        "severe": metric("predictions_total", category="severe_delay", mode="live"),
+    }
+    body = {
+        "mode": "live",
+        "instances": [{**INSTANCE, "DISTANCE": d} for d in (600, 603, 602)],
+    }  # -> on_time, on_time, severe_delay
+    assert client.post("/classify", json=body).status_code == 200
+
+    assert (
+        metric("http_requests_total", endpoint="/classify", method="POST", status="200")
+        == before["requests"] + 1
+    )
+    assert (
+        metric("http_request_duration_seconds_count", endpoint="/classify")
+        == before["latency"] + 1
+    )
+    assert metric("classify_batch_size_count") == before["batches"] + 1
+    assert metric("classify_batch_size_sum") == before["flights"] + 3
+    assert (
+        metric("predictions_total", category="on_time", mode="live")
+        == before["on_time"] + 2
+    )
+    assert (
+        metric("predictions_total", category="severe_delay", mode="live")
+        == before["severe"] + 1
+    )
+
+
+def test_unknown_mode_is_grouped(client):
+    before = metric("predictions_total", category="on_time", mode="unknown")
+    classify(client, INSTANCE)  # no mode in the body
+    assert metric("predictions_total", category="on_time", mode="unknown") == before + 1
+
+
+def test_classify_errors_are_counted_by_type(client, monkeypatch):
+    validation = metric("classify_errors_total", type="validation")
+    inference = metric("classify_errors_total", type="inference")
+    unprocessable = metric(
+        "http_requests_total", endpoint="/classify", method="POST", status="422"
+    )
+
+    assert classify(client, {**INSTANCE, "DISTANCE": -1}).status_code == 422
+    monkeypatch.setattr(FakeModel, "predict", lambda self, X: np.full(len(X), 7))
+    assert classify(client, INSTANCE).status_code == 500
+
+    assert metric("classify_errors_total", type="validation") == validation + 1
+    assert metric("classify_errors_total", type="inference") == inference + 1
+    assert (
+        metric("http_requests_total", endpoint="/classify", method="POST", status="422")
+        == unprocessable + 1
+    )
+
+
+def test_unknown_paths_and_scrapes_do_not_create_series(client):
+    unmatched = metric(
+        "http_requests_total", endpoint="unmatched", method="GET", status="404"
+    )
+    assert client.get("/no/such/path/123").status_code == 404
+    client.get("/metrics")
+    assert (
+        metric("http_requests_total", endpoint="unmatched", method="GET", status="404")
+        == unmatched + 1
+    )
+    assert 'endpoint="/no/such/path/123"' not in client.get("/metrics").text
+    assert 'endpoint="/metrics"' not in client.get("/metrics").text
+
+
+def test_label_deliveries_are_counted_once(logged_app):
+    def deliveries(status):
+        return metric("labels_deliveries_total", status=status, mode="sandbox")
+
+    received, duplicate = deliveries("received"), deliveries("duplicate")
+    severe = metric("labels_received_total", category="severe_delay", mode="sandbox")
+    rejected = metric("labels_deliveries_total", status="rejected", mode="unknown")
+
+    with TestClient(logged_app) as c:
+        body = labels_body(request_id="metrics-test-1")
+        assert c.post("/labels", json=body).status_code == 200
+        assert c.post("/labels", json=body).status_code == 200  # retried delivery
+        assert c.post("/labels", json={"bad": 1}).status_code == 200
+
+    assert deliveries("received") == received + 1
+    assert deliveries("duplicate") == duplicate + 1
+    assert (
+        metric("labels_received_total", category="severe_delay", mode="sandbox")
+        == severe + 1
+    )
+    assert (
+        metric("labels_deliveries_total", status="rejected", mode="unknown")
+        == rejected + 1
+    )
+
+
+def test_failed_label_storage_is_counted(client, monkeypatch):
+    class BrokenLogger:
+        def log_labels(self, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(client.app.state, "prediction_logger", BrokenLogger())
+    before = metric("labels_deliveries_total", status="failed", mode="sandbox")
+    assert client.post("/labels", json=labels_body()).status_code == 503
+    assert (
+        metric("labels_deliveries_total", status="failed", mode="sandbox") == before + 1
+    )
