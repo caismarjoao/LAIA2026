@@ -305,7 +305,7 @@ docker exec flight-delay-inference python -m src.monitoring.drift_job run \
   --db /app/logs/predictions.db --out /app/logs/drift
 ```
 
-Na VM não é preciso lançar nada à mão: o contentor `flight-delay-monitoring-exporter`, instalado pelo deploy, repete este cálculo de hora a hora, continua a escrever os mesmos ficheiros em `/app/logs/drift` e expõe as métricas `flight_delay_drift_*` ao Prometheus (ver a [secção 8.5](#85-dashboard-de-desempenho-e-drift)). Os alertas estão em [`monitoring/prometheus/drift_alerts.yml`](monitoring/prometheus/drift_alerts.yml).
+Na VM não é preciso lançar nada à mão: o contentor `flight-delay-monitoring-exporter`, instalado pelo deploy, repete este cálculo de hora a hora, continua a escrever os mesmos ficheiros em `/app/logs/drift` e expõe as métricas `flight_delay_drift_*` ao Prometheus (ver a [secção 8.5](#85-dashboard-de-desempenho-e-drift)). Os alertas estão em [`deploy/monitoring/prometheus/rules/drift.yml`](deploy/monitoring/prometheus/rules/drift.yml) (ver a [secção 8.6](#86-alertas-e-notificações-no-discord)).
 
 O `drift_reference.json` tem de ser regenerado quando o conjunto de treino mudar: `python -m src.monitoring.drift reference`.
 
@@ -319,8 +319,10 @@ O Prometheus recolhe a cada 15 segundos as métricas da API (`/metrics`), e o Gr
 | **Grafana** | <http://10.17.0.220:3000>, utilizador `admin`, password no secret `GRAFANA_ADMIN_PASSWORD` |
 | **Dashboard de sistema** | pasta **Flight Delay** → **Flight Delay API - System** (é também a página inicial) |
 | **Dashboard do modelo** | pasta **Flight Delay** → **Flight Delay - Model Performance & Drift** ([secção 8.5](#85-dashboard-de-desempenho-e-drift)) |
+| **Alertas** | pasta **Flight Delay** → **Flight Delay - Alerts**, e mensagens no Discord ([secção 8.6](#86-alertas-e-notificações-no-discord)) |
 | **Prometheus** | só dentro da VM, em `127.0.0.1:9090` (não tem login, por isso não fica exposto) |
-| **Configuração** | [`deploy/monitoring/`](deploy/monitoring/): scrape, datasource e dashboards em JSON |
+| **Alertmanager** | só dentro da VM, em `127.0.0.1:9093` |
+| **Configuração** | [`deploy/monitoring/`](deploy/monitoring/): scrape, regras de alerta, Alertmanager, datasources e dashboards em JSON |
 | **Volumes Docker** | `flight-delay-inference_prometheus_data` (90 dias ou 5 GB de histórico) e `flight-delay-inference_grafana_data` (utilizadores e definições) |
 
 ### 8.1. Primeira instalação: criar o secret
@@ -342,7 +344,7 @@ Com a VPN ligada, abre <http://10.17.0.220:3000>.
 Se a página não abrir (porto bloqueado na rede do DEI), usa um túnel SSH. No teu computador:
 
 ```bash
-ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 admin@10.17.0.220
+ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 admin@10.17.0.220
 ```
 
 Enquanto essa sessão estiver aberta, o Grafana fica em <http://localhost:3000> e o Prometheus em <http://localhost:9090>. Em **Status** → **Targets** do Prometheus, o job `inference` deve estar **UP**.
@@ -367,6 +369,9 @@ docker logs --tail 50 flight-delay-prometheus
 docker logs --tail 50 flight-delay-grafana
 curl -s http://127.0.0.1:9108/metrics | grep -E 'last_run_success|perf_macro_f1\{'
 docker logs --tail 50 flight-delay-monitoring-exporter
+curl -s http://127.0.0.1:9093/-/ready
+curl -s http://127.0.0.1:9090/api/v1/alerts      # alertas pendentes e ativos
+docker logs --tail 50 flight-delay-alertmanager
 ```
 
 Tal como o volume das predições, **nunca corras `docker compose down -v` nem `docker volume rm`** nestes volumes.
@@ -394,6 +399,52 @@ Os valores ao longo do tempo vêm do histórico do Prometheus, por isso só exis
 
 Para o relatório: escolhe o período no canto superior direito e usa **Share** → **Export** → **PNG**, ou faz uma captura de ecrã do browser.
 
+### 8.6. Alertas e notificações no Discord
+
+O Prometheus avalia as regras de [`deploy/monitoring/prometheus/rules/`](deploy/monitoring/prometheus/rules/) a cada 15 segundos. Os alertas ativos vão para o Alertmanager, que os agrupa e os envia para o canal do Discord.
+
+**Primeira instalação:** cria o secret `DISCORD_WEBHOOK_URL` com o URL do webhook do canal (Discord: **Editar canal** → **Integrações** → **Webhooks**), tal como o da [secção 8.1](#81-primeira-instalação-criar-o-secret). O deploy escreve-o em `~/flight-delay-inference/secrets/discord_webhook_url`, fora do repositório. Sem o secret, os alertas aparecem no Prometheus e no Grafana mas não são enviados. Para trocar de canal, basta atualizar o secret e voltar a correr o deploy.
+
+**Regras:**
+
+| Área | Alerta | Condição | Espera (`for`) | Severidade |
+|---|---|---|---|---|
+| Sistema | `InferenceApiDown` | o Prometheus não consegue ler a API | 2 min | critical |
+| Sistema | `ClassifyServerErrors` | respostas 5xx de `/classify` acima de 1% | 5 min | critical |
+| Sistema | `ClassifyErrorRateHigh` | respostas 4xx/5xx de `/classify` acima de 5% | 5 min | warning |
+| Sistema | `ClassifyLatencyHigh` | latência p95 de `/classify` acima de 5 s | 10 min | warning |
+| Sistema | `LabelDeliveriesFailing` | entregas de `/labels` com 503 nos últimos 15 min | 1 min | warning |
+| Desempenho | `LiveMacroF1BelowBaseline` | macro-F1 live da última ronda abaixo da baseline "sempre `on_time`" | 30 min | critical |
+| Desempenho | `LiveMacroF1Drop` | macro-F1 live mais de 0,05 abaixo da média dos últimos 7 dias | 1 h | warning |
+| Desempenho | `LiveLabelsStale` | nenhuma label live nova há mais de 3 dias | 1 h | warning |
+| Subgrupos | `SubgroupDegradationWarn` / `Alert` | degradação local de uma companhia ou aeroporto ≥ 0,10 / ≥ 0,15 (limiares calibrados, [docs/subgroup_monitoring.md](docs/subgroup_monitoring.md)) | 1 h / 15 min | warning / critical |
+| Drift | `InputDriftWarn` / `Alert` | PSI > 0,1 / > 0,25, ou categorias novas > 5% / > 15% numa feature | 1 h / 15 min | warning / critical |
+| Monitorização | `MonitoringExporterDown`, `PerformanceJobFailing`, `SubgroupJobFailing`, `DriftJobFailing` | o exportador ou um dos seus cálculos falha | 10–30 min | warning |
+
+**Como se evita o excesso de alertas:**
+
+- Todas as regras têm um tempo de espera (`for`): só disparam se a condição se mantiver.
+- Os alertas de desempenho só avaliam rondas com pelo menos 500 voos live com label, e os de subgrupos grupos com pelo menos 200.
+- O Alertmanager agrupa por alerta e severidade, ou seja, uma mensagem para vários aeroportos ou features. Repete a mensagem de 4 em 4 horas para alertas critical e de 12 em 12 horas para warning, e avisa quando o alerta fica resolvido.
+- Um alerta mais grave esconde o menos grave da mesma coisa (por exemplo, `InputDriftAlert` esconde o `InputDriftWarn` da mesma feature). Com a API em baixo, só se recebe `InferenceApiDown`.
+
+**Retreino:** os alertas com o label `action: retrain` são o sinal para retreinar o modelo: `LiveMacroF1BelowBaseline`, `LiveMacroF1Drop`, `SubgroupDegradationAlert` e `InputDriftAlert`.
+
+**Demonstração**, na VM:
+
+```bash
+# 1. Só a notificação: alerta de teste diretamente no Alertmanager.
+#    Chega ao Discord em cerca de 30 s e fica resolvido ao fim de 5 min.
+docker exec flight-delay-inference python -m src.monitoring.alert_demo test
+
+# 2. De ponta a ponta, com uma regra real: 8 min de pedidos inválidos a /classify (422).
+#    Nada é previsto nem registado. ClassifyErrorRateHigh fica "pending" no
+#    dashboard Alerts, dispara ao fim de 5 min e é resolvido uns minutos depois de o script acabar.
+docker exec flight-delay-inference python -m src.monitoring.alert_demo errors --minutes 8
+```
+
+Para o relatório, tira screenshots de três sítios: o dashboard **Flight Delay - Alerts** (o alerta "pending" e depois "firing"), a mensagem no Discord e a mensagem "RESOLVED". O Alertmanager pode ser aberto com o túnel SSH (`-L 9093:127.0.0.1:9093`) em <http://localhost:9093>, onde também se pode silenciar um alerta durante uma manutenção.
+
 ## Problemas comuns
 
 | O que acontece | Causa provável | O que fazer |
@@ -407,3 +458,4 @@ Para o relatório: escolhe o período no canto superior direito e usa **Share** 
 | Painéis do Grafana sem dados | O Prometheus não consegue ler a API | Em **Status** → **Targets** do Prometheus, o job `inference` tem de estar **UP**; confirma `curl http://127.0.0.1:8080/metrics` na VM |
 | O deploy falha com `SMOKE TEST FAILED` | A nova imagem responde ao `/health`, mas o `/classify` falha ou devolve um formato errado (o contentor novo fica a correr) | Vê o log do passo **Deploy Inference to VM**. A imagem não foi registada, por isso `~/flight-delay-inference/current-image.txt` ainda tem a última que passou: volta a ela em **Actions** → **CD - Inference Docker** → **Run workflow**, com esse `image_ref` |
 | Dashboard do modelo vazio | Ainda não há labels para o modo escolhido, ou o exportador está parado | No dashboard, vê **Performance job** e **Exporter**; na VM, `docker logs --tail 50 flight-delay-monitoring-exporter` |
+| Os alertas não chegam ao Discord | Falta o secret `DISCORD_WEBHOOK_URL`, ou o webhook foi apagado | No dashboard **Alerts**, vê **Alertmanager** e **Discord failures**; na VM, `docker logs --tail 50 flight-delay-alertmanager`; testa com `alert_demo test` |

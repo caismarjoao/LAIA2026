@@ -14,7 +14,7 @@ import yaml
 from prometheus_client import REGISTRY
 
 import src.inference.metrics  # noqa: F401  (registers the API metrics)
-from src.monitoring import drift_job, performance_job
+from src.monitoring import drift_job, performance_job, subgroups
 
 ROOT = Path(__file__).resolve().parents[1]
 MONITORING = ROOT / "deploy" / "monitoring"
@@ -83,6 +83,26 @@ def monitoring_metric_names():
         if line.startswith("# TYPE")
     }
     names.update(performance_job.PREFIX + name for name in performance_job.HELP)
+    subgroup_report = {
+        "n_labelled": 1000,
+        "overall": {"macro_f1": 0.5},
+        "insufficient_data": {"carrier": 1},
+        "groups": [
+            {
+                "kind": "carrier",
+                "group": "AA",
+                "status": "ok",
+                "macro_f1": 0.5,
+                "local_degradation": 0.0,
+                "n": 300,
+            }
+        ],
+    }
+    names.update(
+        line.split()[2]
+        for line in subgroups.render_metrics(subgroup_report).splitlines()
+        if line.startswith("# TYPE")
+    )
     return names
 
 
@@ -166,8 +186,12 @@ def test_datasource_points_to_local_prometheus(datasource):
 # ---------- Dashboards ----------
 
 
-def test_there_are_the_system_and_model_dashboards():
-    assert [p.name for p in DASHBOARDS] == ["api-system.json", "model-performance.json"]
+def test_there_are_the_system_model_and_alert_dashboards():
+    assert [p.name for p in DASHBOARDS] == [
+        "alerts.json",
+        "api-system.json",
+        "model-performance.json",
+    ]
 
 
 @pytest.mark.parametrize("path", DASHBOARDS, ids=lambda p: p.name)
