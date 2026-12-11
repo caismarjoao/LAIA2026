@@ -53,6 +53,15 @@ from src.models.split import (
     random_split_comparison,
     temporal_date_split,
 )
+from src.models.tracking import (
+    feature_spec,
+    lineage_tags,
+    log_config_files,
+    log_confusion_matrix_image,
+    log_data_profile,
+    log_datasets,
+    log_subgroup_metrics,
+)
 
 load_dotenv()
 
@@ -71,6 +80,14 @@ MLFLOW_EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT_NAME") or "flight_delay_tr
 MLFLOW_REGISTERED_MODEL = model_name()
 
 SRC_DIR = Path(__file__).resolve().parents[1]
+
+# Features de entrada por tipo de encoding (registadas em features/feature_spec.json)
+FEATURE_GROUPS = {
+    "input_features": input_features,
+    "numeric_features": numeric_features,
+    "low_card_categorical": low_card_categorical,
+    "high_card_categorical": high_card_categorical,
+}
 
 SELECTION_METRIC = "test_f1_macro"
 # Diferenças de macro-F1 até este valor contam como empate técnico e ganha o
@@ -118,7 +135,16 @@ def log_evaluation(y_test, y_pred, prefix="test"):
         columns=[f"pred_{label}" for label in labels],
     )
     mlflow.log_text(matrix.to_csv(), "evaluation/confusion_matrix.csv")
+    # Prefixo no nome só fora do teste (ex.: val no tuning), para não colidirem
+    image_name = (
+        "confusion_matrix" if prefix == "test" else f"{prefix}_confusion_matrix"
+    )
+    log_confusion_matrix_image(y_test, y_pred, labels, f"evaluation/{image_name}.png")
     mlflow.log_dict(report, "evaluation/classification_report.json")
+    mlflow.log_text(
+        classification_report(y_test, y_pred, zero_division=0, digits=4),
+        "evaluation/classification_report.txt",
+    )
     return metrics
 
 
@@ -166,13 +192,26 @@ def serialized_size_mb(pipeline) -> float:
         return path.stat().st_size / 1024**2
 
 
-def train_and_log_model(name, params, X_train, y_train, X_test, y_test, shared_params):
-    """Treina um modelo num run MLflow nested e devolve a sua linha da comparação."""
+def train_and_log_model(
+    name, params, X_train, y_train, X_test, y_test, shared_params, lineage
+):
+    """Treina um modelo num run MLflow nested e devolve a sua linha da comparação.
+
+    `lineage` = {"tags": ..., "data_path": ...}: commit e versão dos dados, repetidos
+    em cada run para que qualquer modelo seja rastreável sem passar pelo run pai.
+    """
     pipeline = build_pipeline(name, params)
     classifier = pipeline.named_steps["classifier"]
 
     with mlflow.start_run(run_name=name, nested=True) as run:
-        mlflow.set_tag("model_name", name)
+        mlflow.set_tags({"model_name": name, **lineage["tags"]})
+        log_datasets(
+            {"training": X_train, "testing": X_test},
+            lineage["data_path"],
+            lineage["tags"]["data_md5"],
+        )
+        log_data_profile(y_train, y_test)
+        log_config_files()
         mlflow.log_params(
             {
                 **classifier.get_params(),
@@ -188,6 +227,10 @@ def train_and_log_model(name, params, X_train, y_train, X_test, y_test, shared_p
 
         y_pred = pipeline.predict(X_test)
         metrics = log_evaluation(y_test, y_pred)
+        log_subgroup_metrics(X_test, y_test, y_pred, unique_labels(y_test, y_pred))
+        mlflow.log_dict(
+            feature_spec(pipeline, FEATURE_GROUPS), "features/feature_spec.json"
+        )
         size_mb = serialized_size_mb(pipeline)
         mlflow.log_metrics({"train_time_seconds": train_time, "model_size_mb": size_mb})
 
@@ -292,17 +335,29 @@ def main():
         "n_train": len(X_train),
         "n_val": len(X_test),
         **datas_split,
-        "input_features": input_features,
-        "numeric_features": numeric_features,
-        "low_card_categorical": low_card_categorical,
-        "high_card_categorical": high_card_categorical,
+        **FEATURE_GROUPS,
     }
+
+    # Commit do código e versão (MD5) dos dados, em todos os runs (Issue #62)
+    lineage = {"tags": lineage_tags(data_path), "data_path": data_path}
+    print(
+        f"   -> Commit {lineage['tags']['git_commit'][:12]} | "
+        f"dados {lineage['tags']['data_version']}"
+    )
 
     split_label = (
         "random_split_comparison" if COMPARE_RANDOM_SPLIT else "temporal_split"
     )
 
     with mlflow.start_run(run_name=f"multi_model_{split_label}") as parent_run:
+        mlflow.set_tags(lineage["tags"])
+        log_datasets(
+            {"training": X_train, "testing": X_test},
+            data_path,
+            lineage["tags"]["data_md5"],
+        )
+        log_data_profile(y_train, y_test)
+        log_config_files()
         mlflow.log_params(
             {
                 **shared_params,
@@ -324,6 +379,7 @@ def main():
                 X_test,
                 y_test,
                 shared_params,
+                lineage,
             )
             for name in model_names
         ]
