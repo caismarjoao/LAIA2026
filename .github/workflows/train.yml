@@ -71,6 +71,7 @@ jobs:
       # colunas, a 50% a Regressão Logística esgota a memória da VM) e o vencedor
       # retreinado com 50% dos dados (treino + teste), só se o gate o promover.
       # Não usar 100% no refit: com 13,3M voos morre sem memória (exit 137).
+
       - name: Treino
         env:
           TRAIN_MODELS: ${{ github.event_name == 'push' && 'hist_gradient_boosting' || '' }}
