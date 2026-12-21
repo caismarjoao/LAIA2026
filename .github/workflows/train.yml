@@ -69,12 +69,13 @@ jobs:
       # Treino manual (Run workflow) e retreino por API (repository_dispatch):
       # fluxo completo, os 3 modelos comparados com 10% do treino (com as 21
       # colunas, a 50% a Regressão Logística esgota a memória da VM) e o vencedor
-      # retreinado com 100% dos dados (treino + teste), só se o gate o promover.
+      # retreinado com 50% dos dados (treino + teste), só se o gate o promover.
+      # Não usar 100% no refit: com 13,3M voos morre sem memória (exit 137).
       - name: Treino
         env:
           TRAIN_MODELS: ${{ github.event_name == 'push' && 'hist_gradient_boosting' || '' }}
           TRAIN_FRACTION: "0.1"
-          REFIT_FRACTION: ${{ github.event_name == 'push' && '0.1' || '1.0' }}
+          REFIT_FRACTION: ${{ github.event_name == 'push' && '0.1' || '0.5' }}
         run: |
           mkdir -p outputs
           # "-e VAR" sem valor só passa a variável se estiver definida acima;
